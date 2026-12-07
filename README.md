@@ -128,6 +128,19 @@ ARTIO_MONGODB_TEST_USER=root ARTIO_MONGODB_TEST_PASSWORD=... go test ./e2e/
 The out-of-process tests build this program with `-tags artio_fakestore`, which
 adds only the in-memory store's door; a release build has no such tag.
 
+## What CI runs
+
+Every push and pull request (`.github/workflows/ci.yml`):
+
+- `ci/check.sh`: gofmt, vet, build, `go test -race` against the in-memory
+  store (in process and out of process), `go mod verify` and govulncheck.
+- The live job: `TestConformanceAgainstAServer` out of process against a
+  MongoDB 8.0 service with authentication on. It fails if the test skips.
+
+Not run in CI: the throughput measurements (`ARTIO_MONGODB_BENCH_*`), a
+replica set or sharded cluster (the connector reads; it does not use change
+streams), Atlas, and Windows.
+
 ## Licence
 
 Apache-2.0.

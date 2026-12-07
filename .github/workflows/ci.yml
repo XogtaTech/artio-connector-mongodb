@@ -71,8 +71,8 @@ jobs:
         run: |
           set -o pipefail
           go test ./e2e/ -run 'TestConformanceAgainstAServer' -race -count=1 -v -timeout=300s | tee "$RUNNER_TEMP/live.log"
-          if grep -q -- '--- SKIP: TestConformanceAgainstAServer' "$RUNNER_TEMP/live.log"; then
+          if grep -q '^--- SKIP: TestConformanceAgainstAServer ' "$RUNNER_TEMP/live.log"; then
             echo "::error::the live test skipped although a server was given"
             exit 1
           fi
-          grep -q -- '--- PASS: TestConformanceAgainstAServer' "$RUNNER_TEMP/live.log"
+          grep -q '^--- PASS: TestConformanceAgainstAServer ' "$RUNNER_TEMP/live.log"

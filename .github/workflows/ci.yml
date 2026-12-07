@@ -1,0 +1,34 @@
+# Runs on GitHub (xogtatech/artio-connector-mongodb) on every push and pull
+# request. ci/check.sh is the gate; this workflow runs it.
+
+name: ci
+
+on:
+  push:
+    branches: [main, "**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: ci/check.sh
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          # The toolchain go.mod names: the newest patch, so govulncheck
+          # reports this module's dependencies, not standard-library fixes.
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: ci/check.sh
+        run: sh ci/check.sh

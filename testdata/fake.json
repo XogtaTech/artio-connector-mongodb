@@ -1,0 +1,17 @@
+{
+  "password": "fake p@ss/w+rd%:1",
+  "databases": {
+    "shop": {
+      "people": [
+        {"_id": 1, "name": "Ann", "age": {"$numberLong": "42"}, "score": 1.5, "balance": {"$numberDecimal": "1234.50"},
+         "active": true, "born": {"$date": "1980-02-03T04:05:06.789Z"}, "oid": {"$oid": "64b7f0c2a1b2c3d4e5f60718"},
+         "blob": {"$binary": {"base64": "3q2+7w==", "subType": "00"}}, "tags": ["a", 1, null, 2.5],
+         "addr": {"city": "Oslo", "zip": "0150", "at": {"$date": "2020-01-01T00:00:00Z"}}},
+        {"_id": 2, "name": "", "age": null, "note": "line\nbreak \"quoted\""},
+        {"_id": 3, "name": "Zoë 漢字", "score": 1e21, "balance": {"$numberDecimal": "-0.00"},
+         "age": {"$numberLong": "-9223372036854775808"}}
+      ],
+      "empty": []
+    }
+  }
+}

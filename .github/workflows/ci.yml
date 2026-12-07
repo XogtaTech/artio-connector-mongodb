@@ -32,3 +32,47 @@ jobs:
 
       - name: ci/check.sh
         run: sh ci/check.sh
+
+  # The same conformance suite, out of process, against a real MongoDB 8.0
+  # (the version CHANGELOG.md names) instead of the in-memory store. The
+  # test skips when ARTIO_MONGODB_TEST_URI is unset, so this job runs it by
+  # name and fails if it reports a skip rather than a pass.
+  live:
+    name: live MongoDB 8.0
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      mongodb:
+        image: mongo:8.0
+        env:
+          MONGO_INITDB_ROOT_USERNAME: root
+          # A throwaway password for a container that lives as long as this job.
+          MONGO_INITDB_ROOT_PASSWORD: ci-throwaway-pw
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet -u root -p ci-throwaway-pw --eval 'db.runCommand({ping:1}).ok'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      ARTIO_MONGODB_TEST_URI: mongodb://127.0.0.1:27017/?authSource=admin
+      ARTIO_MONGODB_TEST_USER: root
+      ARTIO_MONGODB_TEST_PASSWORD: ci-throwaway-pw
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: go test ./e2e/ against the server
+        run: |
+          set -o pipefail
+          go test ./e2e/ -run 'TestConformanceAgainstAServer' -race -count=1 -v -timeout=300s | tee "$RUNNER_TEMP/live.log"
+          if grep -q -- '--- SKIP: TestConformanceAgainstAServer' "$RUNNER_TEMP/live.log"; then
+            echo "::error::the live test skipped although a server was given"
+            exit 1
+          fi
+          grep -q -- '--- PASS: TestConformanceAgainstAServer' "$RUNNER_TEMP/live.log"

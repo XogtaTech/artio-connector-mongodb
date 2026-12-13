@@ -17,7 +17,7 @@ or Windows. 0.x: the options and the column inference may still change.
 
 ## Install it into a released platform
 
-You need Go 1.25 or newer (the MongoDB driver's floor), on any machine that
+You need Go 1.26 or newer (golang.org/x/text's floor), on any machine that
 builds for the platform's OS and architecture.
 
 ```sh

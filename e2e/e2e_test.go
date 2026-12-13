@@ -10,15 +10,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	connect "github.com/xogtatech/artio-connect"
+	"github.com/xogtatech/artio-connect/connectv2"
 	"github.com/xogtatech/artio-connect/process"
 	"github.com/xogtatech/artio-connector-mongodb/internal/fixtures"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -63,7 +66,18 @@ func TestConformanceOutOfProcess(t *testing.T) {
 	connect.VerifyRegistration(t, "mongodb", fixtures.For(map[string]string{"uri": "127.0.0.1:1"})...)
 }
 
-// The same suite, out of process, against a real server, when one is named:
+// The v2 suite, out of process: process.RegisterDir finds that the program
+// offers protocol 2 for "mongodb", and typed batches, plans, splits and
+// resume tokens cross the process boundary.
+func TestV2ConformanceOutOfProcess(t *testing.T) {
+	if !connectv2.Native("mongodb") {
+		t.Fatal("the program does not offer protocol 2 for mongodb")
+	}
+	t.Setenv("ARTIO_CONNECTOR_MONGODB_FAKE", fakePath)
+	connectv2.VerifyRegistration(t, "mongodb", fixtures.V2For("shop", map[string]string{"uri": "127.0.0.1:1"})...)
+}
+
+// The same suites, out of process, against a real server, when one is named:
 //
 //	ARTIO_MONGODB_TEST_URI=mongodb://127.0.0.1:27017/?authSource=admin
 //	ARTIO_MONGODB_TEST_USER=root ARTIO_MONGODB_TEST_PASSWORD=...
@@ -75,7 +89,7 @@ func TestConformanceAgainstAServer(t *testing.T) {
 	if uri == "" {
 		t.Skip("ARTIO_MONGODB_TEST_URI is not set; no server to test against")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 	opts := mopts.Client().ApplyURI(uri)
 	if u := os.Getenv("ARTIO_MONGODB_TEST_USER"); u != "" {
@@ -98,6 +112,11 @@ func TestConformanceAgainstAServer(t *testing.T) {
 	fx[0].Config.Location = dbName + ".people"
 	fx[1].Config.Options["database"] = dbName
 	connect.VerifyRegistration(t, "mongodb", fx...)
+	t.Run("v2", func(t *testing.T) {
+		connectv2.VerifyRegistration(t, "mongodb", fixtures.V2For(dbName, map[string]string{"uri": serverURI(uri, dbName)})...)
+	})
+
+	t.Run("throughput", func(t *testing.T) { throughput(ctx, t, admin, dbName, uri) })
 
 	reg, _ := connect.Lookup("mongodb")
 	keys, err := reg.Keys(ctx, fx[0].Config, connect.KeysRequest{Schema: dbName, Tables: []string{"people"}})
@@ -140,16 +159,115 @@ func seed(ctx context.Context, t *testing.T, c *mongo.Client, dbName string) {
 	if err := db.CreateCollection(ctx, "people", mopts.CreateCollection().SetValidator(validator)); err != nil {
 		t.Fatal(err)
 	}
+	// collated compares strings case-insensitively unless told otherwise:
+	// a string filter pushed down there would match what Eval does not.
+	if err := db.CreateCollection(ctx, "collated", mopts.CreateCollection().
+		SetCollation(&mopts.Collation{Locale: "en", Strength: 2})); err != nil {
+		t.Fatal(err)
+	}
+	for coll, docs := range raw.Databases["shop"] {
+		for _, d := range docs {
+			var doc bson.D
+			if err := bson.UnmarshalExtJSON(d, false, &doc); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Collection(coll).InsertOne(ctx, doc); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	if err := db.CreateCollection(ctx, "empty"); err != nil {
 		t.Fatal(err)
 	}
-	for _, d := range raw.Databases["shop"]["people"] {
-		var doc bson.D
-		if err := bson.UnmarshalExtJSON(d, false, &doc); err != nil {
+}
+
+// throughput reads one collection of 300,000 documents three ways, out of
+// process, and logs rows per second: v1 text rows over protocol 1, and v2
+// typed batches over protocol 2 in one split and in four _id ranges read at
+// once. Logged, not asserted: a shared runner's numbers are a comparison.
+func throughput(ctx context.Context, t *testing.T, admin *mongo.Client, dbName, uri string) {
+	const n = 300_000
+	coll := admin.Database(dbName).Collection("bench")
+	batch := make([]any, 0, 10_000)
+	for i := 0; i < n; i++ {
+		batch = append(batch, bson.D{{Key: "_id", Value: int64(i)}, {Key: "name", Value: fmt.Sprintf("name %d", i)},
+			{Key: "amount", Value: float64(i) / 100}, {Key: "at", Value: bson.NewDateTimeFromTime(time.Unix(int64(i), 0))},
+			{Key: "ok", Value: i%2 == 0}})
+		if len(batch) == cap(batch) {
+			if _, err := coll.InsertMany(ctx, batch); err != nil {
+				t.Fatal(err)
+			}
+			batch = batch[:0]
+		}
+	}
+	cfg := fixtures.For(map[string]string{"uri": serverURI(uri, dbName), "split_documents": fmt.Sprint(n / 4)})[0].Config
+	cfg.Location = dbName + ".bench"
+	report := func(what string, rows int, start time.Time) {
+		d := time.Since(start)
+		t.Logf("%-40s %d rows in %v: %.0f rows/s", what, rows, d.Round(time.Millisecond), float64(rows)/d.Seconds())
+		if rows != n {
+			t.Errorf("%s read %d rows, want %d", what, rows, n)
+		}
+	}
+	reg, _ := connect.Lookup("mongodb")
+	start := time.Now()
+	src, err := reg.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := 0
+	for {
+		if _, _, err := src.Next(); err == io.EOF {
+			break
+		} else if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.Collection("people").InsertOne(ctx, doc); err != nil {
+		rows++
+	}
+	src.Close()
+	report("v1 text rows, protocol 1", rows, start)
+
+	reg2, _ := connectv2.Lookup("mongodb")
+	for _, most := range []int{1, 4} {
+		start := time.Now()
+		r, err := connectv2.Prepare(ctx, reg2, cfg, connectv2.ReadRequest{MaxSplits: most})
+		if err != nil {
 			t.Fatal(err)
 		}
+		counts := make([]int, len(r.Plan.Splits))
+		errs := make([]error, len(r.Plan.Splits))
+		var wg sync.WaitGroup
+		for i := range r.Plan.Splits {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				src, err := r.Open(ctx, i, nil)
+				if err != nil {
+					errs[i] = err
+					return
+				}
+				defer src.Close()
+				for {
+					b, err := src.NextBatch(8192)
+					if err == io.EOF {
+						return
+					}
+					if err != nil {
+						errs[i] = err
+						return
+					}
+					counts[i] += b.Rows
+				}
+			}(i)
+		}
+		wg.Wait()
+		total := 0
+		for i := range counts {
+			if errs[i] != nil {
+				t.Fatal(errs[i])
+			}
+			total += counts[i]
+		}
+		report(fmt.Sprintf("v2 typed batches, protocol 2, %d split(s)", len(r.Plan.Splits)), total, start)
 	}
 }

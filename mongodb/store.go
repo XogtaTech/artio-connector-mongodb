@@ -19,25 +19,52 @@ import (
 // against documents in memory, as well as against a server when one is
 // available.
 type store interface {
-	// schema is a collection's columns, and whether it is a view.
-	schema(ctx context.Context, db, coll string) (cols []string, view bool, err error)
-	find(ctx context.Context, db, coll string, byID bool, batch int32) (cursor, error)
+	// describe is a collection's fields, in column order, each with every
+	// BSON type a document holds in it; whether it is a view; and whether
+	// its default collation is a language's rather than binary.
+	describe(ctx context.Context, db, coll string) (collectionInfo, error)
+	find(ctx context.Context, db, coll string, q findQuery) (cursor, error)
+	// count is the documents matching filter; with a nil filter, an
+	// estimate from the collection's metadata.
+	count(ctx context.Context, db, coll string, filter bson.D) (int64, error)
+	// idBounds divides the collection into n runs of about equal size in
+	// _id order and returns the smallest _id of each.
+	idBounds(ctx context.Context, db, coll string, n int) ([]bson.RawValue, error)
 	databases(ctx context.Context) ([]string, error)
 	collections(ctx context.Context, db string) ([]collection, error)
 	close(ctx context.Context) error
 }
 
+type collectionInfo struct {
+	fields    []field
+	view      bool
+	collation bool // a default collation other than simple (binary)
+}
+
+// findQuery is a read: a query document, the fields to return (nil for
+// all), whether in _id order, and documents per round trip.
+type findQuery struct {
+	filter     bson.D
+	projection bson.D
+	byID       bool
+	batch      int32
+}
+
 type cursor interface {
 	Next(ctx context.Context) bool
 	Current() bson.Raw
+	// RemainingBatchLength is how many documents Next returns before it has
+	// to ask the server for more.
+	RemainingBatchLength() int
 	Err() error
 	Close(ctx context.Context) error
 }
 
 type collection struct {
-	name     string
-	view     bool
-	required []string // a $jsonSchema validator's required fields
+	name      string
+	view      bool
+	collation bool     // a default collation other than simple
+	required  []string // a $jsonSchema validator's required fields
 }
 
 // dial connects. A variable for the tests' in-memory store.
@@ -92,85 +119,128 @@ type server struct{ client *mongo.Client }
 
 func (s *server) close(ctx context.Context) error { return s.client.Disconnect(ctx) }
 
-// schema asks the server for every top-level field name in the collection.
-// The work happens where the data is: one pass, and only the names cross
-// the network.
-func (s *server) schema(ctx context.Context, db, coll string) ([]string, bool, error) {
+// describe asks the server for every top-level field name in the
+// collection and the BSON types each holds. The work happens where the data
+// is: one pass, and only the names and type names cross the network.
+func (s *server) describe(ctx context.Context, db, coll string) (collectionInfo, error) {
+	var info collectionInfo
 	colls, err := s.collections(ctx, db)
 	if err != nil {
-		return nil, false, err
+		return info, err
 	}
-	view, exists := false, false
+	exists := false
 	for _, c := range colls {
 		if c.name == coll {
-			view, exists = c.view, true
+			info.view, info.collation, exists = c.view, c.collation, true
 		}
 	}
 	if !exists {
-		return nil, false, errors.New("no such collection")
+		return info, errors.New("no such collection")
 	}
 	c := s.client.Database(db).Collection(coll)
 	pipeline := mongo.Pipeline{
 		{{Key: "$project", Value: bson.D{{Key: "_id", Value: 0},
 			{Key: "k", Value: bson.D{{Key: "$map", Value: bson.D{
 				{Key: "input", Value: bson.D{{Key: "$objectToArray", Value: "$$ROOT"}}},
-				{Key: "in", Value: "$$this.k"}}}}}}}},
+				{Key: "in", Value: bson.D{{Key: "k", Value: "$$this.k"}, {Key: "t", Value: bson.D{{Key: "$type", Value: "$$this.v"}}}}}}}}}}}},
 		{{Key: "$unwind", Value: "$k"}},
-		{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$k"}}}},
+		{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$k.k"}, {Key: "t", Value: bson.D{{Key: "$addToSet", Value: "$k.t"}}}}}},
 	}
 	cur, err := c.Aggregate(ctx, pipeline, mopts.Aggregate().SetAllowDiskUse(true))
 	if err != nil {
-		return nil, false, err
+		return info, err
 	}
 	defer cur.Close(context.Background())
-	var all []string
+	var all []field
 	for cur.Next(ctx) {
-		name, ok := cur.Current.Lookup("_id").StringValueOK()
-		if !ok {
-			return nil, false, errors.New("the field-name scan returned something that is not a name")
+		var got struct {
+			Name  string   `bson:"_id"`
+			Types []string `bson:"t"`
 		}
-		all = append(all, name)
+		if err := cur.Decode(&got); err != nil {
+			return info, errors.New("the field scan returned something that is not a name and its types")
+		}
+		all = append(all, field{Name: got.Name, Types: got.Types})
 	}
 	if err := cur.Err(); err != nil {
-		return nil, false, err
+		return info, err
 	}
 	var first []string
 	findOne := mopts.FindOne()
-	if !view {
+	if !info.view {
 		findOne.SetSort(bson.D{{Key: "_id", Value: 1}})
 	}
 	raw, err := c.FindOne(ctx, bson.D{}, findOne).Raw()
 	switch {
 	case errors.Is(err, mongo.ErrNoDocuments):
 	case err != nil:
-		return nil, false, err
+		return info, err
 	default:
 		elems, err := raw.Elements()
 		if err != nil {
-			return nil, false, err
+			return info, err
 		}
 		for _, e := range elems {
 			first = append(first, e.Key())
 		}
 	}
+	info.fields = orderFields(first, all)
 
-	return columnsFor(first, all), view, nil
+	return info, nil
 }
 
-func (s *server) find(ctx context.Context, db, coll string, byID bool, batch int32) (cursor, error) {
+func (s *server) find(ctx context.Context, db, coll string, q findQuery) (cursor, error) {
 	opts := mopts.Find()
-	if byID {
+	if q.byID {
 		opts.SetSort(bson.D{{Key: "_id", Value: 1}})
 	}
-	if batch > 0 {
-		opts.SetBatchSize(batch)
+	if q.batch > 0 {
+		opts.SetBatchSize(q.batch)
 	}
-	cur, err := s.client.Database(db).Collection(coll).Find(ctx, bson.D{}, opts)
+	if q.projection != nil {
+		opts.SetProjection(q.projection)
+	}
+	filter := q.filter
+	if filter == nil {
+		filter = bson.D{}
+	}
+	cur, err := s.client.Database(db).Collection(coll).Find(ctx, filter, opts)
 	if err != nil {
 		return nil, err
 	}
 
 	return serverCursor{cur}, nil
+}
+
+func (s *server) count(ctx context.Context, db, coll string, filter bson.D) (int64, error) {
+	c := s.client.Database(db).Collection(coll)
+	if filter == nil {
+		return c.EstimatedDocumentCount(ctx)
+	}
+
+	return c.CountDocuments(ctx, filter)
+}
+
+// idBounds is $bucketAuto over _id: the server sorts the keys and cuts them
+// into n buckets of about equal size.
+func (s *server) idBounds(ctx context.Context, db, coll string, n int) ([]bson.RawValue, error) {
+	cur, err := s.client.Database(db).Collection(coll).Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$bucketAuto", Value: bson.D{{Key: "groupBy", Value: "$_id"}, {Key: "buckets", Value: n}}}},
+	}, mopts.Aggregate().SetAllowDiskUse(true))
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(context.Background())
+	var out []bson.RawValue
+	for cur.Next(ctx) {
+		v, err := cur.Current.LookupErr("_id", "min")
+		if err != nil {
+			return nil, errors.New("$bucketAuto returned a bucket with no minimum")
+		}
+		out = append(out, bson.RawValue{Type: v.Type, Value: append([]byte(nil), v.Value...)})
+	}
+
+	return out, cur.Err()
 }
 
 type serverCursor struct{ *mongo.Cursor }
@@ -203,6 +273,9 @@ func (s *server) collections(ctx context.Context, db string) ([]collection, erro
 	for _, sp := range specs {
 		c := collection{name: sp.Name, view: sp.Type == "view"}
 		if sp.Options != nil {
+			if loc, err := sp.Options.LookupErr("collation", "locale"); err == nil {
+				c.collation = loc.StringValue() != "simple"
+			}
 			if req, err := sp.Options.LookupErr("validator", "$jsonSchema", "required"); err == nil {
 				if arr, ok := req.ArrayOK(); ok {
 					vals, _ := arr.Values()

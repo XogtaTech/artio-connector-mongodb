@@ -9,8 +9,8 @@ It is written as any third party would write a connector: this module depends
 on the published SDK, [`github.com/xogtatech/artio-connect`](https://github.com/xogtatech/artio-connect),
 and on MongoDB's official pure-Go driver, and on nothing of Artio's.
 
-**Status:** v0.1.0. Passes the artio-connect conformance suite in process, out
-of process, and against a real MongoDB 8.0 with authentication on (in CI on
+**Status:** v0.1.0. Passes the artio-connect conformance suites, v1 and v2
+(experimental), in process, out of process, and against a real MongoDB 8.0 with authentication on (in CI on
 every push). Run against MongoDB 8.0 on Linux and macOS through the Artio
 platform demo; not yet against a replica set or sharded cluster in CI, Atlas,
 or Windows. 0.x: the options and the column inference may still change.
@@ -68,6 +68,8 @@ source:
 | `tls_skip_verify` | `true` for TLS without checking the server's certificate. |
 | `tls_root_ca` | A PEM file of the CA that signed the server's certificate. |
 | `batch_size` | Documents per round trip; the server's default otherwise. |
+| `split_documents` | Documents per `_id` range split (contract v2); 1000000 by default. |
+| `watermark` | A field to offer as the plan's watermark (contract v2): one BSON type, in every document, never null. |
 
 The credential is the user's password. It reaches the connector on stdin
 only, goes to the driver as a field (never inside a URI), and is removed from
@@ -77,8 +79,8 @@ any error the driver produces.
 treats any option named like `auth…` as a credential and refuses it in a
 contract.
 
-A `query` option is refused: a collection is read whole. There is no
-watermark either, so an incremental pipeline merges a full read on its keys.
+A `query` option is refused: a collection is read whole, narrowed only by
+what a contract v2 platform asks for (below).
 
 ## What a collection reads as
 
@@ -92,15 +94,35 @@ way to add once rows have started. That costs a second pass over the
 collection on the server. If a document with a new field is written during the
 read, the read fails rather than dropping the field; run it again.
 
-**Rows** come in `_id` order (views in their natural order). Each value is
-text, in the connector contract's canonical forms:
+**Types.** The same pass records every BSON type each field holds. A field
+is **typed only when every value it holds has one BSON type** (nulls aside);
+a field that mixes types — `int` and `long` included — or holds documents or
+arrays is a string column in the text forms below.
+
+| one BSON type | contract v2 type |
+|---|---|
+| string, symbol | `string` |
+| int32 *or* int64 | `int64` |
+| double | `float64` |
+| decimal128 | `decimal`, canonical text with the fewest digits (`1234.50` is `1234.5`); a NaN or infinite Decimal128 fails the read |
+| bool | `bool` |
+| date | `timestamptz`, in UTC |
+| ObjectId | `string`, 24 lowercase hex digits |
+| binary | `bytes` |
+| anything else, or a mixture | `string`, the text form |
+
+`_id` is NOT NULL. A document written during the read with a value of
+another type in a typed field fails the read, as a new field does.
+
+**Rows** come in `_id` order (views in their natural order). A v1 platform
+reads each value as text, in the connector contract's canonical forms:
 
 | BSON | text |
 |---|---|
 | string, symbol | as it is |
 | int32, int64 | decimal digits |
 | double | shortest round-trip digits, never an exponent; `NaN`, `Infinity`, `-Infinity` |
-| decimal128 | plain notation at the value's own scale (`1234.50` stays `1234.50`) |
+| decimal128 | in a decimal field, the fewest digits (`1234.5`); in a mixed field, plain notation at the value's own scale (`1234.50`) |
 | bool | `true` / `false` |
 | date | RFC 3339 in UTC with `Z` — a BSON date is an instant: `2026-09-11T14:30:05.123Z` |
 | ObjectId | 24 lowercase hex digits |
@@ -115,15 +137,65 @@ schema or `options.database`) or of every database but `admin`, `local` and
 `_id` as each collection's primary key, NOT NULL with any fields a
 `$jsonSchema` validator requires; a view has no key.
 
+## Contract v2
+
+The connector registers through artio-connect's `connectv2` (experimental
+there), and the program offers process protocol 2 for it: a v2 platform gets
+typed columnar batches in binary frames and can push work down; a v1 platform
+reads the same code as text rows over protocol 1. One implementation, so the
+two cannot disagree.
+
+| capability | what it covers |
+|---|---|
+| projection | A `$project` of the fields asked for (and `_id`, for resume tokens); in the connector instead when a field's name has a dot or starts with `$`. |
+| filter | The conjuncts MongoDB evaluates exactly as `connectv2.Eval` does, as a query document; the rest is reported not applied and evaluated by the platform. |
+| partitions | Ranges of `_id` cut by `$bucketAuto`, one per `split_documents` documents, when every `_id` has one BSON type of an ordered kind (string only under a binary collation). Not for a view. |
+| resume | A collection is read in `_id` order; each batch carries the last `_id` read, and a split reopened at it reads `{_id: {$gt: last}}`. Same conditions as partitions. |
+| watermark | `options.watermark`: a typed field (not bool or binary) that the plan checks no document lacks or holds null in. |
+
+### What is pushed down
+
+MongoDB orders values across BSON types, matches `$ne` against a missing
+field, and compares strings under the collection's default collation, so a
+comparison is pushed down only where none of that can show:
+
+| field | pushed down |
+|---|---|
+| one BSON type: int, long, double, decimal, bool, ObjectId | every comparison and `IN` (a NaN literal is not; NaN values are excluded from `<` and `<=`, since MongoDB sorts NaN below every number) |
+| one BSON type: date | every comparison, when the literal is whole milliseconds |
+| one BSON type: string | every comparison, when the collection has no default collation (MongoDB's simple collation is binary, as `Eval` is) |
+| binary, symbol, mixed types, documents, arrays | `IS NULL` and `IS NOT NULL` only |
+
+`<>` is sent as `{$ne: v, $type: t}`, so a document without the field is not
+matched (it is under `$ne` alone, and is not under `Eval`). Null tests treat
+null, undefined and a missing field alike. `AND` and `OR` are pushed down when
+every part of them is. A field whose name has a dot or starts with `$` cannot
+be named in a query and is never pushed down.
+
+### Limits
+
+- The schema pass reads the whole collection on the server, as before; the
+  plan carries its result in each split's token, so opening a split does not
+  repeat it.
+- A view, a collection whose `_id`s mix BSON types, or one with string `_id`s
+  and a non-binary default collation is one split and gives no resume tokens:
+  `$gt` does not cross types.
+- A field written with a new type during the read fails it.
+- `connectv2` and process protocol 2 are experimental in artio-connect.
+
 ## Tests
 
 ```sh
 go test -race ./...
 ```
 
-runs the artio-connect conformance suite three ways over the same documents
-(`testdata/fake.json`): in process and out of process against an in-memory
-store, and — when a server is named — out of process against a real MongoDB:
+runs the artio-connect conformance suites, v1 (`connect.Verify`) and v2
+(`connectv2.Verify`, through `process.RegisterDir` and protocol 2 out of
+process), three ways over the same documents (`testdata/fake.json`): in
+process and out of process against an in-memory store — which evaluates the
+query documents the connector writes with MongoDB's own rules
+(`mongodb/match.go`) — and, when a server is named, out of process against a
+real MongoDB, where it also logs v1 against v2 read throughput:
 
 ```sh
 ARTIO_MONGODB_TEST_URI='mongodb://127.0.0.1:27017/?authSource=admin' \
@@ -141,9 +213,13 @@ Every push and pull request (`.github/workflows/ci.yml`):
 - `ci/check.sh`: gofmt, vet, build, `go test -race` against the in-memory
   store (in process and out of process), `go mod verify` and govulncheck.
 - The live job: `TestConformanceAgainstAServer` out of process against a
-  MongoDB 8.0 service with authentication on. It fails if the test skips.
+  MongoDB 8.0 service with authentication on — the v1 and v2 suites (the
+  latter against a collection with a case-insensitive default collation too),
+  and a v1-against-v2 throughput log over 300,000 documents. It fails if the
+  test skips.
 
-Not run in CI: the throughput measurements (`ARTIO_MONGODB_BENCH_*`), a
+Not run in CI: the `ARTIO_MONGODB_BENCH_*` measurements against your own
+data, a
 replica set or sharded cluster (the connector reads; it does not use change
 streams), Atlas, and Windows.
 

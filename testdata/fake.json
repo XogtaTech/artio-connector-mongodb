@@ -11,7 +11,24 @@
         {"_id": 3, "name": "Zoë 漢字", "score": 1e21, "balance": {"$numberDecimal": "-0.00"},
          "age": {"$numberLong": "-9223372036854775808"}}
       ],
-      "empty": []
+      "empty": [],
+      "events": [
+        {"_id": {"$oid": "64b7f0c2a1b2c3d4e5f60701"}, "at": {"$date": "2026-09-01T10:00:00.001Z"}, "kind": "a", "n": 1,
+         "amount": {"$numberDecimal": "10.50"}},
+        {"_id": {"$oid": "64b7f0c2a1b2c3d4e5f60702"}, "at": {"$date": "2026-09-02T10:00:00Z"}, "kind": "B", "n": "one",
+         "amount": {"$numberDecimal": "-3"}},
+        {"_id": {"$oid": "64b7f0c2a1b2c3d4e5f6070a"}, "at": {"$date": "2026-09-03T10:00:00Z"}, "kind": "b", "n": null},
+        {"_id": {"$oid": "64b7f0c2a1b2c3d4e5f6070b"}, "at": {"$date": "2026-09-04T10:00:00.5Z"}, "kind": "a ", "n": 2.5,
+         "amount": {"$numberDecimal": "0.001"}},
+        {"_id": {"$oid": "74b7f0c2a1b2c3d4e5f60700"}, "at": {"$date": "2026-09-05T10:00:00Z"}, "kind": "Zoë 😀", "n": 3,
+         "amount": {"$numberDecimal": "-0.00"}}
+      ],
+      "collated": [
+        {"_id": 1, "kind": "Ann"},
+        {"_id": 2, "kind": "ann"},
+        {"_id": 3, "kind": "ANN"}
+      ]
     }
-  }
+  },
+  "collations": ["shop.collated"]
 }

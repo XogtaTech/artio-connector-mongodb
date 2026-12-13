@@ -4,12 +4,15 @@ package mongodb
 
 import (
 	"context"
+	"math"
 	"math/big"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	connect "github.com/xogtatech/artio-connect"
+	"github.com/xogtatech/artio-connect/connectv2"
 	"github.com/xogtatech/artio-connector-mongodb/internal/fixtures"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -132,7 +135,7 @@ func TestDiscoveryInMemory(t *testing.T) {
 	cfg := connect.Config{Kind: Kind, Options: map[string]string{"uri": "h:1", "user": "tester"},
 		Credential: func(context.Context) (string, error) { return fixtures.Password, nil }}
 	tables, err := Tables(context.Background(), cfg, connect.TablesRequest{})
-	if err != nil || len(tables) != 2 || tables[1] != (connect.Table{Schema: "shop", Name: "people", Kind: "table"}) {
+	if err != nil || len(tables) != 4 || tables[3] != (connect.Table{Schema: "shop", Name: "people", Kind: "table"}) {
 		t.Fatalf("tables: %+v %v", tables, err)
 	}
 	keys, err := Keys(context.Background(), cfg, connect.KeysRequest{Schema: "shop", Tables: []string{"people"}})
@@ -143,5 +146,91 @@ func TestDiscoveryInMemory(t *testing.T) {
 	if _, err := Tables(context.Background(), cfg, connect.TablesRequest{}); err == nil ||
 		!strings.Contains(err.Error(), "no credential") {
 		t.Errorf("a user with no password: %v", err)
+	}
+}
+
+// The v2 suite, in process, against the documents in memory: types,
+// projection, the filters the store's own MongoDB semantics (match.go)
+// evaluate, _id ranges, resume tokens and watermarks.
+func TestV2ConformanceInProcess(t *testing.T) {
+	useMemStore(t)
+	connectv2.VerifyRegistration(t, Kind, fixtures.V2For("shop", map[string]string{"uri": "127.0.0.1:1"})...)
+}
+
+// What a plan reports pushed down: strings only under a binary collation,
+// never on a field of mixed types, binData, or below a millisecond.
+func TestPushdownIsReported(t *testing.T) {
+	useMemStore(t)
+	cfg := func(loc string) connect.Config {
+		return connect.Config{Kind: Kind, Location: loc, Options: map[string]string{"uri": "h:1", "user": "tester"},
+			Credential: func(context.Context) (string, error) { return fixtures.Password, nil }}
+	}
+	str := connectv2.StringValue
+	for _, tc := range []struct {
+		loc    string
+		filter connectv2.Expr
+		want   bool
+	}{
+		{"shop.people", connectv2.Eq("name", str("Ann")), true},
+		{"shop.people", connectv2.Lt("name", str("Ann")), true},
+		{"shop.collated", connectv2.Eq("kind", str("ann")), false},
+		{"shop.collated", connectv2.IsNull("kind"), true},
+		{"shop.events", connectv2.Eq("n", str("one")), false},
+		{"shop.people", connectv2.Eq("blob", connectv2.BytesValue([]byte{1})), false},
+		{"shop.people", connectv2.Gt("born", connectv2.TimestampTZValue(time.Unix(0, 1))), false},
+		{"shop.people", connectv2.Gt("born", connectv2.TimestampTZValue(time.Unix(0, 1e6))), true},
+		{"shop.people", connectv2.Lt("score", connectv2.Float64Value(math.NaN())), false},
+		{"shop.events", connectv2.Eq("_id", str("not hex")), false},
+		{"shop.events", connectv2.Or(connectv2.Eq("kind", str("a")), connectv2.Eq("n", str("1"))), false},
+	} {
+		p, err := plan(context.Background(), cfg(tc.loc), connectv2.ReadRequest{Filter: []connectv2.Expr{tc.filter}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Applied[0] != tc.want {
+			t.Errorf("%s %s: applied %v, want %v", tc.loc, tc.filter, p.Applied[0], tc.want)
+		}
+	}
+}
+
+// A watermark is a field of one type that no document lacks.
+func TestAWatermarkMustBeEverywhere(t *testing.T) {
+	useMemStore(t)
+	for field, want := range map[string]string{"age": "missing or null", "n": "more than one", "nope": "no document"} {
+		loc := "shop.people"
+		if field == "n" {
+			loc = "shop.events"
+		}
+		c := connect.Config{Kind: Kind, Location: loc, Options: map[string]string{"uri": "h:1", "user": "tester", "watermark": field},
+			Credential: func(context.Context) (string, error) { return fixtures.Password, nil }}
+		_, err := plan(context.Background(), c, connectv2.ReadRequest{})
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v", field, err)
+		}
+	}
+}
+
+// The store's MongoDB semantics, where they differ from Eval's: across
+// types, NaN, and $ne on a missing field.
+func TestTheStoreMatchesAsMongoDBDoes(t *testing.T) {
+	doc, _ := bson.Marshal(bson.D{{Key: "a", Value: int32(5)}, {Key: "s", Value: "x"}, {Key: "f", Value: math.NaN()}})
+	for _, tc := range []struct {
+		filter bson.D
+		want   bool
+	}{
+		{bson.D{{Key: "a", Value: bson.D{{Key: "$lt", Value: int64(6)}}}}, true},
+		{bson.D{{Key: "a", Value: bson.D{{Key: "$eq", Value: 5.0}}}}, true},
+		{bson.D{{Key: "a", Value: bson.D{{Key: "$lt", Value: "z"}}}}, false},
+		{bson.D{{Key: "f", Value: bson.D{{Key: "$lt", Value: 0.0}}}}, true},
+		{bson.D{{Key: "f", Value: bson.D{{Key: "$eq", Value: math.NaN()}}}}, true},
+		{bson.D{{Key: "missing", Value: bson.D{{Key: "$ne", Value: 1}}}}, true},
+		{bson.D{{Key: "missing", Value: bson.D{{Key: "$ne", Value: 1}, {Key: "$type", Value: "int"}}}}, false},
+		{bson.D{{Key: "s", Value: bson.D{{Key: "$exists", Value: true}, {Key: "$not", Value: bson.D{{Key: "$type", Value: bson.A{int32(10)}}}}}}}, true},
+	} {
+		f, _ := bson.Marshal(tc.filter)
+		got, err := matches(doc, f)
+		if err != nil || got != tc.want {
+			t.Errorf("%v: %v %v, want %v", tc.filter, got, err, tc.want)
+		}
 	}
 }

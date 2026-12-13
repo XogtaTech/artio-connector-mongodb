@@ -23,30 +23,18 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	connect "github.com/xogtatech/artio-connect"
-	"go.mongodb.org/mongo-driver/v2/bson"
+	"github.com/xogtatech/artio-connect/connectv2"
 )
 
 // Kind is what a contract names to read MongoDB.
 const Kind = "mongodb"
-
-func init() {
-	connect.Register(connect.Registration{
-		Kind:     Kind,
-		Describe: "MongoDB collection, over the native protocol",
-		Open:     Open,
-		Tables:   Tables,
-		Keys:     Keys,
-	})
-}
 
 // options are the connector's settings, from Config.Options.
 type options struct {
@@ -54,11 +42,14 @@ type options struct {
 	tlsSkipVerify       bool
 	tlsRootCA           string
 	batchSize           int32
+	splitDocuments      int64
+	watermark           string
 }
 
 var known = map[string]bool{
 	"uri": true, "database": true, "user": true,
 	"tls_skip_verify": true, "tls_root_ca": true, "batch_size": true,
+	"split_documents": true, "watermark": true,
 }
 
 func parseOptions(cfg connect.Config) (options, error) {
@@ -74,10 +65,11 @@ func parseOptions(cfg connect.Config) (options, error) {
 	if len(bad) > 0 {
 		sort.Strings(bad)
 		return options{}, fmt.Errorf("mongodb: unknown option %s; this connector takes uri, database, "+
-			"user, tls_skip_verify, tls_root_ca and batch_size", strings.Join(bad, ", "))
+			"user, tls_skip_verify, tls_root_ca, batch_size, split_documents and watermark", strings.Join(bad, ", "))
 	}
 	get := func(k string) string { return strings.TrimSpace(cfg.Options[k]) }
-	o := options{uri: get("uri"), database: get("database"), user: get("user"), tlsRootCA: get("tls_root_ca")}
+	o := options{uri: get("uri"), database: get("database"), user: get("user"), tlsRootCA: get("tls_root_ca"),
+		splitDocuments: defaultSplitDocuments, watermark: get("watermark")}
 	if o.uri == "" {
 		return options{}, errors.New("mongodb: options.uri is required: host:port, or a mongodb:// URI without a password")
 	}
@@ -106,6 +98,13 @@ func parseOptions(cfg connect.Config) (options, error) {
 			return options{}, fmt.Errorf("mongodb: options.batch_size is %q; it is a number of documents, above zero", v)
 		}
 		o.batchSize = int32(n)
+	}
+	if v := get("split_documents"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n <= 0 {
+			return options{}, fmt.Errorf("mongodb: options.split_documents is %q; it is a number of documents, above zero", v)
+		}
+		o.splitDocuments = n
 	}
 
 	return o, nil
@@ -167,7 +166,7 @@ func namespace(cfg connect.Config, o options) (string, string, error) {
 	return db, coll, nil
 }
 
-// Open reads a collection whole.
+// Open reads a collection whole, for a v1 platform: the v2 read as text rows.
 //
 // Config:
 //
@@ -187,50 +186,19 @@ func namespace(cfg connect.Config, o options) (string, string, error) {
 //	                       certificate.
 //	Options["batch_size"]  documents per round trip; the server's default
 //	                       otherwise.
+//	Options["split_documents"]  documents per _id range split (contract
+//	                       v2); 1000000 by default.
+//	Options["watermark"]   a field to offer as the plan's watermark (contract
+//	                       v2): one BSON type, never missing or null.
 //	Credential             the user's password.
 func Open(ctx context.Context, cfg connect.Config) (connect.Source, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	o, err := parseOptions(cfg)
-	if err != nil {
-		return nil, err
-	}
-	db, coll, err := namespace(cfg, o)
-	if err != nil {
-		return nil, err
-	}
-	pw, err := password(ctx, cfg, o)
-	if err != nil {
-		return nil, err
-	}
-	scrub := scrubber(pw)
-	st, err := dial(ctx, o, pw)
-	if err != nil {
-		return nil, scrub(err)
-	}
-	cols, view, err := st.schema(ctx, db, coll)
-	if err != nil {
-		_ = st.close(context.Background())
-		return nil, scrub(fmt.Errorf("mongodb: %s.%s: %w", db, coll, err))
-	}
-	// Ordered by _id where the collection has the index for it: the same
-	// collection read twice comes back in the same order, which a person
-	// comparing two runs relies on. A view has no index to use.
-	cur, err := st.find(ctx, db, coll, !view, o.batchSize)
-	if err != nil {
-		_ = st.close(context.Background())
-		return nil, scrub(fmt.Errorf("mongodb: %s.%s: %w", db, coll, err))
-	}
-	s := &source{ctx: ctx, st: st, cur: cur, cols: cols, scrub: scrub, name: db + "." + coll,
-		index:  make(map[string]int, len(cols)),
-		values: make([]string, len(cols)), present: make([]bool, len(cols))}
-	for i, c := range cols {
-		s.index[c] = i
-	}
-
-	return s, nil
+	return v1.Open(ctx, cfg)
 }
+
+// v1 is this connector as a v1 platform sees it: the v2 side (v2.go),
+// adapted to text rows by artio-connect. One implementation, so the two
+// cannot drift.
+var v1 = connectv2.ToV1(registration)
 
 // columnsFor orders a collection's field names: _id, then the fields of its
 // first document in that document's order, then every other name sorted.
@@ -267,102 +235,6 @@ func columnsFor(first []string, all []string) []string {
 	}
 
 	return out
-}
-
-type source struct {
-	ctx   context.Context
-	st    store
-	cur   cursor
-	name  string
-	cols  []string
-	index map[string]int
-	scrub func(error) error
-
-	values  []string
-	present []bool
-	scratch []byte
-	err     error
-	closed  bool
-}
-
-func (s *source) Columns() []string { return s.cols }
-
-func (s *source) Next() ([]string, []bool, error) {
-	switch {
-	case s.closed:
-		return nil, nil, errors.New("mongodb: Next after Close")
-	case s.err != nil:
-		return nil, nil, s.err
-	case s.ctx.Err() != nil:
-		s.err = fmt.Errorf("mongodb: %s: %w", s.name, s.ctx.Err())
-		return nil, nil, s.err
-	}
-	if !s.cur.Next(s.ctx) {
-		if err := s.cur.Err(); err != nil {
-			s.err = s.scrub(fmt.Errorf("mongodb: %s: %w", s.name, err))
-			return nil, nil, s.err
-		}
-		if err := s.ctx.Err(); err != nil {
-			s.err = fmt.Errorf("mongodb: %s: %w", s.name, err)
-			return nil, nil, s.err
-		}
-		s.err = io.EOF
-		return nil, nil, io.EOF
-	}
-	if err := s.row(s.cur.Current()); err != nil {
-		s.err = fmt.Errorf("mongodb: %s: %w", s.name, err)
-		return nil, nil, s.err
-	}
-
-	return s.values, s.present, nil
-}
-
-// row fills values and present from one document.
-func (s *source) row(doc bson.Raw) error {
-	for i := range s.present {
-		s.values[i], s.present[i] = "", false
-	}
-	elems, err := doc.Elements()
-	if err != nil {
-		return fmt.Errorf("a document does not parse: %w", err)
-	}
-	for _, e := range elems {
-		key := e.Key()
-		i, ok := s.index[key]
-		if !ok {
-			// The schema was the whole collection's a moment ago; a field
-			// nobody had then was written during the read. Dropping it would
-			// lose data without a word, and the columns cannot grow.
-			return fmt.Errorf("field %q appeared after the columns were computed (the collection "+
-				"changed during the read); read it again", key)
-		}
-		if s.present[i] {
-			return fmt.Errorf("a document has the field %q twice", key)
-		}
-		v, ok, err := text(e.Value(), &s.scratch)
-		if err != nil {
-			return fmt.Errorf("field %q: %w", key, err)
-		}
-		s.values[i], s.present[i] = v, ok
-	}
-
-	return nil
-}
-
-func (s *source) Close() error {
-	if s.closed {
-		return nil
-	}
-	s.closed = true
-	// Bounded and detached from the read's context, which may be the
-	// reason for closing: the server should still hear that the cursor is
-	// finished with, or it holds it for ten minutes.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = s.cur.Close(ctx)
-	_ = s.st.close(ctx)
-
-	return nil
 }
 
 // scrubber returns a function that removes the password, in the forms a

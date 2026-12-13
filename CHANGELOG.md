@@ -1,23 +1,17 @@
 # Changelog
 
-## Unreleased
+## v0.3.0
 
-### Contract v2
+Contract v2. Requires `github.com/xogtatech/artio-connect` v1.1.1 (v1.1.0
+added `connectv2`, where it is experimental; v1.1.1 fixes `ToV1` handing out
+buffered rows after cancellation, which is how a v1 platform reads this
+connector) and Go 1.26.
 
-- **Registers through artio-connect's `connectv2`** (artio-connect v1.1.0,
-  where it is experimental); the program offers process protocol 2 for
-  `mongodb`. A v1 platform reads the same code through `connectv2.ToV1`;
-  `mongodb.Open` is that adapter.
-- **Typed fields.** The schema pass records each field's BSON types; a field
-  with one type is typed (int64, float64, decimal, bool, timestamptz, bytes,
-  string), any other is text in the v1 forms.
-- **Projection** as a `$project`; **filters** as a query document only where
-  MongoDB's comparison is `Eval`'s (README, "What is pushed down").
-- **Splits** on `_id` ranges from `$bucketAuto`; the last `_id` as the
-  **resume token**; an optional **watermark**.
-- New options `split_documents` and `watermark`.
+### Behaviour changes — check your contracts
 
-### Changed for v1 readers — check your contracts
+These apply to every reader, including a v1 platform that knows nothing of
+contract v2, because `mongodb.Open` is now the v2 connector behind
+`connectv2.ToV1`.
 
 - **A Decimal128 field is written with the fewest digits**: `1234.50` is now
   `1234.5`, and `-0.00` is `0`. The value is the same; the text is the
@@ -27,7 +21,21 @@
   has no decimal value. In a mixed field it is still `NaN` / `Infinity`.
 - **A document written during the read with a new type in a typed field
   fails the read**, as a new field already did.
-- Requires artio-connect v1.1.0.
+
+### Added — contract v2
+
+- **Registers through artio-connect's `connectv2`**; the program offers
+  process protocol 2 for `mongodb`. A v1 platform reads the same code
+  through `connectv2.ToV1`; `mongodb.Open` is that adapter.
+- **Typed fields.** The schema pass records each field's BSON types; a field
+  with one type is typed (int64, float64, decimal, bool, timestamptz, bytes,
+  string), any other is text in the v1 forms.
+- **Projection** as a `$project`; **filters** as a query document only where
+  MongoDB's comparison is `Eval`'s (README, "What is pushed down").
+- **Splits** on `_id` ranges from `$bucketAuto` (`split_documents` per split,
+  default 1,000,000); the last `_id` as the **resume token**; an optional
+  **watermark**.
+- New options `split_documents` and `watermark`.
 
 ## v0.1.0
 

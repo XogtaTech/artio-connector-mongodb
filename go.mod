@@ -4,7 +4,7 @@ go 1.25.0
 
 // Builds use a Go whose standard library has the fixes govulncheck knows of;
 // the go line above is only the oldest that can compile this.
-toolchain go1.26.11
+toolchain go1.26.12
 
 require github.com/xogtatech/artio-connect v1.0.0
 

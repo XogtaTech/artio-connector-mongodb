@@ -9,6 +9,12 @@ It is written as any third party would write a connector: this module depends
 on the published SDK, [`github.com/xogtatech/artio-connect`](https://github.com/xogtatech/artio-connect),
 and on MongoDB's official pure-Go driver, and on nothing of Artio's.
 
+**Status:** v0.1.0. Passes the artio-connect conformance suite in process, out
+of process, and against a real MongoDB 8.0 with authentication on (in CI on
+every push). Run against MongoDB 8.0 on Linux and macOS through the Artio
+platform demo; not yet against a replica set or sharded cluster in CI, Atlas,
+or Windows. 0.x: the options and the column inference may still change.
+
 ## Install it into a released platform
 
 You need Go 1.25 or newer (the MongoDB driver's floor), on any machine that
@@ -143,4 +149,5 @@ streams), Atlas, and Windows.
 
 ## Licence
 
-Apache-2.0.
+Apache-2.0. Security reports: security@xogtatech.com, see
+[SECURITY.md](SECURITY.md).

@@ -12,8 +12,9 @@ and on MongoDB's official pure-Go driver, and on nothing of Artio's.
 **Status:** v0.4.0. Passes the artio-connect conformance suites, v1 and v2
 (experimental), in process, out of process, and against a real MongoDB 8.0 with authentication on (in CI on
 every push). Run against MongoDB 8.0 on Linux and macOS through the Artio
-platform demo; not yet against a replica set or sharded cluster in CI, Atlas,
-or Windows. 0.x: the options and the column inference may still change.
+platform demo, and on Windows 11 as a signed `artio-connector-mongodb.exe`
+read by artio-extract (contracts v1 and v2); not yet against a replica set or
+sharded cluster in CI, or Atlas. 0.x: the options and the column inference may still change.
 
 ## Install it into a released platform
 
@@ -42,6 +43,12 @@ artio-extract connect -kinds
 For another machine, cross-compile: `GOOS=linux GOARCH=amd64 go build -trimpath
 -o artio-connector-mongodb .` — the driver is pure Go, so there is no C
 toolchain to match.
+
+On Windows the platform considers only `.exe` files: build
+`-o artio-connector-mongodb.exe`, copy it (and its `.exe.sig`, if you sign it)
+into `%USERPROFILE%\.artio\connectors` or `%ARTIO_CONNECTORS_DIR%`, and sign
+the `.exe` itself. There is no sandbox on Windows; signatures are what it
+checks.
 
 From then on `kind: mongodb` works everywhere a connector kind does: the
 authoring API lists it, samples it, lists its collections and their keys, and
@@ -262,7 +269,8 @@ Every push and pull request (`.github/workflows/ci.yml`):
 Not run in CI: the `ARTIO_MONGODB_BENCH_*` measurements against your own
 data, a
 replica set or sharded cluster (the connector reads; it does not use change
-streams), Atlas, and Windows.
+streams), Atlas, and MongoDB on Windows. The unit and in-memory conformance
+tests run natively on Windows in CI.
 
 ## Licence
 

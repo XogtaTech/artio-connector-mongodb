@@ -76,3 +76,19 @@ jobs:
             exit 1
           fi
           grep -q '^--- PASS: TestConformanceAgainstAServer ' "$RUNNER_TEMP/live.log"
+
+      # The same suites against the same server, as a platform that trusts
+      # one key and will not run a connector it cannot sandbox: the program
+      # is signed with a throwaway key made for this run, its manifest allows
+      # TCP port 27017 only, and artio-connect's sandbox must apply in full
+      # (Landlock with network rules, and seccomp) or the run is refused.
+      - name: signed, in the strict sandbox, against the server
+        env:
+          ARTIO_MONGODB_TEST_SIGNED: "1"
+          ARTIO_CONNECTORS_SANDBOX: strict
+        run: |
+          set -o pipefail
+          go test ./e2e/ -run 'TestConformanceAgainstAServer' -count=1 -v -timeout=300s 2>&1 | tee "$RUNNER_TEMP/signed.log"
+          grep -q '^--- PASS: TestConformanceAgainstAServer ' "$RUNNER_TEMP/signed.log"
+          grep -q 'signature verified (mongodb e2e' "$RUNNER_TEMP/signed.log"
+          grep -q 'TCP connect only to ports \[27017\]' "$RUNNER_TEMP/signed.log"

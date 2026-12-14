@@ -8,14 +8,14 @@ dependency, not a derivation.
 | Module | Version | Licence | Used for |
 |---|---|---|---|
 | `go.mongodb.org/mongo-driver/v2` | v2.11.0 | Apache-2.0 | the MongoDB driver |
-| `github.com/xogtatech/artio-connect` | v1.1.1 | Apache-2.0 | the connector contract (Xogta Technologies Limited) |
+| `github.com/xogtatech/artio-connect` | v1.2.0 | Apache-2.0 | the connector contract (Xogta Technologies Limited) |
 
 `mongo-driver` is published by MongoDB, Inc. (Copyright (C) MongoDB, Inc.
 2017-present). It ships its own `THIRD-PARTY-NOTICES` file, which travels with
 the module and lists the code it carries from other projects; a binary built
 from this tree should carry that file too.
 
-## Modules the driver brings
+## Modules the driver and artio-connect bring
 
 These are every non-standard-library module compiled into the connector
 binary at the versions pinned in `go.mod` today.
@@ -29,6 +29,7 @@ binary at the versions pinned in `go.mod` today.
 | `golang.org/x/crypto` | v0.60.0 | BSD-3-Clause |
 | `golang.org/x/net` | v0.64.0 | BSD-3-Clause |
 | `golang.org/x/sync` | v0.25.0 | BSD-3-Clause |
+| `golang.org/x/sys` | v0.50.0 | BSD-3-Clause; Linux builds only, through artio-connect's sandbox |
 | `golang.org/x/text` | v0.45.0 | BSD-3-Clause |
 
 Each module's licence text travels with the module. The MIT and BSD licences

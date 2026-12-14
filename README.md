@@ -9,7 +9,7 @@ It is written as any third party would write a connector: this module depends
 on the published SDK, [`github.com/xogtatech/artio-connect`](https://github.com/xogtatech/artio-connect),
 and on MongoDB's official pure-Go driver, and on nothing of Artio's.
 
-**Status:** v0.3.0. Passes the artio-connect conformance suites, v1 and v2
+**Status:** v0.4.0. Passes the artio-connect conformance suites, v1 and v2
 (experimental), in process, out of process, and against a real MongoDB 8.0 with authentication on (in CI on
 every push). Run against MongoDB 8.0 on Linux and macOS through the Artio
 platform demo; not yet against a replica set or sharded cluster in CI, Atlas,

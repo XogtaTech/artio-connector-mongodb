@@ -48,6 +48,43 @@ authoring API lists it, samples it, lists its collections and their keys, and
 `artio-run` runs contracts that name it. To upgrade, replace the file; to
 remove, delete it.
 
+## Signing it, and the sandbox it runs in
+
+A platform built on artio-connect (Artio's artio-extract among them) can
+refuse to run a connector that is not signed by a key it trusts
+(`ARTIO_CONNECTORS_TRUSTED_KEYS`), and on Linux runs every connector in a
+sandbox. What that enforces, and on which OS, is in
+[artio-connect's README](https://github.com/xogtatech/artio-connect#signatures-and-the-sandbox).
+
+**Sign what you built.** No binaries of this connector are published, so the
+key is yours: you build it, you review it, you sign it, and your platforms
+trust your key.
+
+```sh
+go run github.com/xogtatech/artio-connect/cmd/artio-connect-sign@latest keygen -out ~/artio-signing/ops
+go run github.com/xogtatech/artio-connect/cmd/artio-connect-sign@latest sign \
+    -key ~/artio-signing/ops.key -version 0.3.0 \
+    -network tcp-ports -tcp-port 27017 artio-connector-mongodb
+install -m 755 artio-connector-mongodb ~/.artio/connectors/
+install -m 644 artio-connector-mongodb.sig ~/.artio/connectors/
+export ARTIO_CONNECTORS_TRUSTED_KEYS=~/artio-signing/ops.pub   # on the platform
+```
+
+List every port your servers listen on with `-tcp-port`. A `mongodb+srv://`
+URI resolves its hosts over DNS, which works (DNS travels over UDP, and UDP is
+not restricted). With `-network any` the network is not limited at all.
+
+**The sandbox (Linux).** The connector reads nothing outside its own
+directory and the system's, and writes only to its private temporary
+directory. So a `tls_root_ca` file must be granted to it:
+
+```sh
+export ARTIO_CONNECTORS_SANDBOX_READ=/etc/artio/mongo-ca.pem
+```
+
+Without that grant the read fails with `permission denied`. Nothing else in
+the connector touches the filesystem.
+
 ## A contract
 
 ```yaml
@@ -66,7 +103,7 @@ source:
 | `user` | The user to sign in as. None means no authentication. |
 | `database` | The database, when the location names only the collection (a collection name may contain dots; a database name may not). |
 | `tls_skip_verify` | `true` for TLS without checking the server's certificate. |
-| `tls_root_ca` | A PEM file of the CA that signed the server's certificate. |
+| `tls_root_ca` | A PEM file of the CA that signed the server's certificate. On Linux the platform's sandbox must be told it may read it (`ARTIO_CONNECTORS_SANDBOX_READ`). |
 | `batch_size` | Documents per round trip; the server's default otherwise. |
 | `split_documents` | Documents per `_id` range split (contract v2); 1000000 by default. |
 | `watermark` | A field to offer as the plan's watermark (contract v2): one BSON type, in every document, never null. |
@@ -216,7 +253,11 @@ Every push and pull request (`.github/workflows/ci.yml`):
   MongoDB 8.0 service with authentication on — the v1 and v2 suites (the
   latter against a collection with a case-insensitive default collation too),
   and a v1-against-v2 throughput log over 300,000 documents. It fails if the
-  test skips.
+  test skips. It then runs again with the program signed by a throwaway key,
+  its manifest allowing TCP port 27017 only, under artio-connect's strict
+  sandbox (`ARTIO_MONGODB_TEST_SIGNED=1`, `ARTIO_CONNECTORS_SANDBOX=strict`).
+- On Linux, every out-of-process test runs in artio-connect's sandbox, which
+  is on by default; the tests grant it `testdata/fake.json`.
 
 Not run in CI: the `ARTIO_MONGODB_BENCH_*` measurements against your own
 data, a

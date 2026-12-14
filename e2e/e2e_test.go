@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +24,7 @@ import (
 	connect "github.com/xogtatech/artio-connect"
 	"github.com/xogtatech/artio-connect/connectv2"
 	"github.com/xogtatech/artio-connect/process"
+	"github.com/xogtatech/artio-connect/trust"
 	"github.com/xogtatech/artio-connector-mongodb/internal/fixtures"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -49,14 +51,56 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "building the connector:", err)
 		os.Exit(1)
 	}
+	fakePath, _ = filepath.Abs("../testdata/fake.json")
+	// On Linux the platform runs the connector in a sandbox that reads
+	// nothing outside its own directory and the system's; the hermetic
+	// store's file is granted as an operator grants a TLS CA file.
+	if os.Getenv(process.SandboxReadEnv) == "" {
+		_ = os.Setenv(process.SandboxReadEnv, fakePath)
+	}
+	// ARTIO_MONGODB_TEST_SIGNED=1 runs everything as a platform that trusts
+	// one key would: the program signed with a throwaway key, network
+	// limited by its manifest to TCP port 27017 (or ARTIO_MONGODB_TEST_PORT).
+	if os.Getenv("ARTIO_MONGODB_TEST_SIGNED") != "" {
+		if err := signForTest(exe); err != nil {
+			fmt.Fprintln(os.Stderr, "signing the connector:", err)
+			os.Exit(1)
+		}
+	}
 	if _, err := process.RegisterDir(dir); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	fakePath, _ = filepath.Abs("../testdata/fake.json")
 	code := m.Run()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)
+}
+
+// signForTest signs exe with a key made for this run, trusts only that key,
+// and declares the one TCP port the server listens on.
+func signForTest(exe string) error {
+	port := uint16(27017)
+	if p := os.Getenv("ARTIO_MONGODB_TEST_PORT"); p != "" {
+		n, err := strconv.ParseUint(p, 10, 16)
+		if err != nil {
+			return err
+		}
+		port = uint16(n)
+	}
+	sec, pub, err := trust.GenerateKey("throwaway e2e key")
+	if err != nil {
+		return err
+	}
+	caps := trust.Capabilities{Network: trust.NetworkTCPPorts, TCPPorts: []uint16{port}}
+	if err := trust.SignFile(exe, trust.Manifest{Version: "e2e", Capabilities: caps}, sec); err != nil {
+		return err
+	}
+	keys := filepath.Join(filepath.Dir(exe), "trusted.pub")
+	if err := os.WriteFile(keys, []byte(pub.String()+"\n"), 0o644); err != nil {
+		return err
+	}
+
+	return os.Setenv(process.TrustedKeysEnv, keys)
 }
 
 // The whole suite, out of process, against the documents in memory: no

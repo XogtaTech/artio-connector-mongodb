@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Requires artio-connect's connector-trust change (pinned to its pre-release
+  commit; re-pin to the tag before release). Nothing in the connector
+  changed. On a Linux platform built with it, the connector runs sandboxed,
+  so a `tls_root_ca` file needs `ARTIO_CONNECTORS_SANDBOX_READ`; see "Signing
+  it, and the sandbox it runs in" in the README.
+- CI runs the live suite a second time signed, with the network limited to
+  TCP port 27017, under the strict sandbox.
+- `RELEASE.md`: how a release would be signed. The steps are disabled until
+  a signing key exists, and none does.
+
 ## v0.3.0
 
 Contract v2. Requires `github.com/xogtatech/artio-connect` v1.1.1 (v1.1.0

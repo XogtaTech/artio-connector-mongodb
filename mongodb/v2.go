@@ -32,12 +32,24 @@ import (
 //     not cross types.
 //   - Watermark: options.watermark, a field of one BSON type that no
 //     document lacks or holds null in.
+//   - Snapshot: asked for one, the plan opens a snapshot session — read
+//     concern "snapshot" — and describes, counts and splits the collection
+//     (or view) in it; the snapshot is the cluster time the server read at,
+//     "<seconds>.<increment>". Every split, every resume and every plan
+//     pinned to it opens its own snapshot session at that atClusterTime, so
+//     they all read one state of the collection. It needs what MongoDB's
+//     snapshot reads need — a replica set or sharded cluster, 5.0 or later
+//     — and every read of it to start within the server's
+//     minSnapshotHistoryWindowInSeconds (300 by default) of the snapshot; a
+//     read outside it fails with SnapshotTooOld rather than reading later
+//     data. A read that does not ask is best effort: each split and resume
+//     is its own query on the collection as it is then.
 
 var registration = connectv2.Registration{
 	Kind:     Kind,
 	Describe: "MongoDB collection, over the native protocol",
 	Capabilities: connectv2.Capabilities{
-		Projection: true, Filter: true, Partitions: true, Resume: true, Watermark: true,
+		Projection: true, Filter: true, Partitions: true, Resume: true, Watermark: true, Snapshot: true,
 	},
 	Plan:   plan,
 	Open:   openV2,
@@ -161,16 +173,74 @@ func (c *connection) fail(err error) error {
 	return c.scrub(fmt.Errorf("mongodb: %s.%s: %w", c.db, c.coll, err))
 }
 
+// snapshotID is a cluster time as a Plan.Snapshot; parseSnapshot reads it
+// back.
+func snapshotID(t bson.Timestamp) string { return fmt.Sprintf("%d.%d", t.T, t.I) }
+
+func parseSnapshot(id string) (bson.Timestamp, error) {
+	var t bson.Timestamp
+	if _, err := fmt.Sscanf(id, "%d.%d", &t.T, &t.I); err != nil || id != snapshotID(t) || t.IsZero() {
+		return t, fmt.Errorf("mongodb: %q is not a snapshot this connector gave", id)
+	}
+
+	return t, nil
+}
+
+// atSnapshot moves a connection to a snapshot session: at the snapshot
+// named, or at the server's next read when none is.
+func (c *connection) atSnapshot(ctx context.Context, id string) error {
+	var at bson.Timestamp
+	if id != "" {
+		t, err := parseSnapshot(id)
+		if err != nil {
+			return err
+		}
+		at = t
+	}
+	st, err := c.st.snapshot(ctx, at)
+	if err != nil {
+		return c.failSnapshot(err)
+	}
+	c.st = st
+
+	return nil
+}
+
+// failSnapshot says what a snapshot read needs, with the server's reason.
+func (c *connection) failSnapshot(err error) error {
+	return c.scrub(fmt.Errorf("mongodb: %s.%s: a snapshot read (read concern \"snapshot\": a replica set or "+
+		"sharded cluster, MongoDB 5.0 or later, read within minSnapshotHistoryWindowInSeconds of the "+
+		"snapshot) failed: %w", c.db, c.coll, err))
+}
+
 func plan(ctx context.Context, cfg connect.Config, req connectv2.ReadRequest) (connectv2.Plan, error) {
-	p := connectv2.Plan{Applied: make([]bool, len(req.Filter))}
+	p := connectv2.Plan{Applied: make([]bool, len(req.Filter)), Consistency: connectv2.ConsistencyBestEffort}
+	snapshot := req.Consistency == connectv2.ConsistencySnapshot
+	if !snapshot && req.Snapshot != "" {
+		return p, errors.New("mongodb: a snapshot is named and no snapshot read asked for")
+	}
 	c, err := connectTo(ctx, cfg)
 	if err != nil {
 		return p, err
 	}
-	defer c.st.close(context.Background())
+	defer func() { _ = c.st.close(context.Background()) }()
+	fail := c.fail
+	if snapshot {
+		if err := c.atSnapshot(ctx, req.Snapshot); err != nil {
+			return p, err
+		}
+		fail = c.failSnapshot
+	}
 	info, err := c.st.describe(ctx, c.db, c.coll)
 	if err != nil {
-		return p, c.fail(err)
+		return p, fail(err)
+	}
+	if snapshot {
+		at := c.st.snapshotTime()
+		if at.IsZero() {
+			return p, c.failSnapshot(errors.New("the server named no atClusterTime"))
+		}
+		p.Consistency, p.Snapshot = connectv2.ConsistencySnapshot, snapshotID(at)
 	}
 	r := newCollectionRead(c.db, c.coll, info.fields, info.view, info.collation)
 	out, err := r.project(req.Columns)
@@ -197,7 +267,7 @@ func plan(ctx context.Context, cfg connect.Config, req connectv2.ReadRequest) (c
 		missing, _ := translate(connectv2.IsNull(w), r.byName, r.simple)
 		n, err := c.st.count(ctx, c.db, c.coll, missing)
 		if err != nil {
-			return p, c.fail(err)
+			return p, fail(err)
 		}
 		if n > 0 {
 			return p, fmt.Errorf("mongodb: options.watermark %q is missing or null in %d documents; a "+
@@ -283,6 +353,13 @@ func openV2(ctx context.Context, cfg connect.Config, req connectv2.OpenRequest) 
 	if err := bson.Unmarshal(req.Split.Token, &tok); err != nil || len(tok.Fields) == 0 {
 		return nil, fmt.Errorf("mongodb: split %q is not one a plan of this connector gave", req.Split.ID)
 	}
+	snapshot := req.Read.Consistency == connectv2.ConsistencySnapshot
+	if snapshot && req.Read.Snapshot == "" {
+		return nil, errors.New("mongodb: a snapshot read opened without its plan's snapshot")
+	}
+	if !snapshot && req.Read.Snapshot != "" {
+		return nil, errors.New("mongodb: a snapshot is named and no snapshot read asked for")
+	}
 	c, err := connectTo(ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -290,6 +367,13 @@ func openV2(ctx context.Context, cfg connect.Config, req connectv2.OpenRequest) 
 	fail := func(err error) (connectv2.Source, error) {
 		_ = c.st.close(context.Background())
 		return nil, err
+	}
+	failRead := c.fail
+	if snapshot {
+		if err := c.atSnapshot(ctx, req.Read.Snapshot); err != nil {
+			return fail(err)
+		}
+		failRead = c.failSnapshot
 	}
 	r := newCollectionRead(c.db, c.coll, tok.Fields, tok.View, tok.Collation)
 	out, err := r.project(req.Read.Columns)
@@ -350,7 +434,7 @@ func openV2(ctx context.Context, cfg connect.Config, req connectv2.OpenRequest) 
 	}
 	cur, err := c.st.find(ctx, c.db, c.coll, q)
 	if err != nil {
-		return fail(c.fail(err))
+		return fail(failRead(err))
 	}
 	s := &source{ctx: ctx, c: c, cur: cur, name: c.db + "." + c.coll, cols: out, resumable: resumable,
 		at: make(map[string]int, len(r.cols)), slots: make([]bson.RawValue, len(out)), have: make([]bool, len(out))}

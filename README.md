@@ -196,6 +196,22 @@ two cannot disagree.
 | partitions | Ranges of `_id` cut by `$bucketAuto`, one per `split_documents` documents, when every `_id` has one BSON type of an ordered kind (string only under a binary collation). Not for a view. |
 | resume | A collection is read in `_id` order; each batch carries the last `_id` read, and a split reopened at it reads `{_id: {$gt: last}}`. Same conditions as partitions. |
 | watermark | `options.watermark`: a typed field (not bool or binary) that the plan checks no document lacks or holds null in. |
+| snapshot | Asked for a snapshot read, the plan opens a snapshot session (read concern `snapshot`) and describes, counts and splits the collection or view in it; the plan's snapshot is the cluster time the server read at (`<seconds>.<increment>`). Every split, every resume and every plan pinned to that snapshot opens its own snapshot session at that `atClusterTime`, so all of them read one state of the collection, whatever is written meanwhile. |
+
+### Read consistency
+
+A read that asks for a snapshot (`consistency: snapshot` in contract v2) gets
+one point-in-time view across all its splits, resumes and retries, and its plan
+names the cluster time, which Artio records with the run. MongoDB gives
+snapshot reads on a replica set or sharded cluster, 5.0 or later; each split
+must start within the server's `minSnapshotHistoryWindowInSeconds` of the
+snapshot (300 by default; raise it on the server for longer reads). Outside
+that, the read fails with `SnapshotTooOld` rather than reading later data. On
+a standalone server a read that requires a snapshot is refused at planning,
+with the reason.
+
+A read that does not ask for one is `best_effort`: each split and each resume
+is its own query of the collection as it is when it runs.
 
 ### What is pushed down
 
@@ -259,16 +275,20 @@ Every push and pull request (`.github/workflows/ci.yml`):
 - The live job: `TestConformanceAgainstAServer` out of process against a
   MongoDB 8.0 service with authentication on — the v1 and v2 suites (the
   latter against a collection with a case-insensitive default collation too),
-  and a v1-against-v2 throughput log over 300,000 documents. It fails if the
+  the refusal of a snapshot read by a standalone server, and a v1-against-v2
+  throughput log over 300,000 documents. It fails if the
   test skips. It then runs again with the program signed by a throwaway key,
   its manifest allowing TCP port 27017 only, under artio-connect's strict
   sandbox (`ARTIO_MONGODB_TEST_SIGNED=1`, `ARTIO_CONNECTORS_SANDBOX=strict`).
+- The replica-set job: the same test against a one-member MongoDB 8.0
+  replica set, where the consistency case runs as a snapshot read — every
+  split part-read while four goroutines update and insert, then reread,
+  resumed and replanned at the same snapshot.
 - On Linux, every out-of-process test runs in artio-connect's sandbox, which
   is on by default; the tests grant it `testdata/fake.json`.
 
 Not run in CI: the `ARTIO_MONGODB_BENCH_*` measurements against your own
-data, a
-replica set or sharded cluster (the connector reads; it does not use change
+data, a sharded cluster (the connector reads; it does not use change
 streams), Atlas, and MongoDB on Windows. The unit and in-memory conformance
 tests run natively on Windows in CI.
 

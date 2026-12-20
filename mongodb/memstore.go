@@ -89,7 +89,7 @@ func (m *memStore) snapshotTime() bson.Timestamp {
 		return bson.Timestamp{}
 	}
 
-	return bson.Timestamp{T: uint32(m.pinned + 1)}
+	return bson.Timestamp{T: uint32(m.pinned + 1)} // #nosec G115 -- test store: pinned is a version index, small and non-negative here
 }
 
 func (m *memStore) login(pw string) (store, error) {

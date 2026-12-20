@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **TLS 1.2 minimum, stated.** The TLS configuration built for
+  `tls_root_ca` or `tls_skip_verify` now sets TLS 1.2 as its minimum
+  explicitly; Go's client default was already 1.2, so nothing that connected
+  before stops connecting.
+
 Requires the artio-connect commit that adds read consistency to contract v2.
 
 - **Snapshot reads.** The connector declares `snapshot`. A read that asks for

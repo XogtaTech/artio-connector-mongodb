@@ -114,7 +114,10 @@ func (o options) tlsConfig() (*tls.Config, error) {
 	if !o.tlsSkipVerify && o.tlsRootCA == "" {
 		return nil, nil
 	}
-	c := &tls.Config{InsecureSkipVerify: o.tlsSkipVerify} //nolint:gosec // only when asked for by name
+	c := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: o.tlsSkipVerify, // #nosec G402 -- only when the source's options.tls_skip_verify asks for it by name; the operator's choice (artio-etl docs/adr/0004-deliveries-enforce-within-artios-boundary.md)
+	}
 	if o.tlsRootCA != "" {
 		pem, err := os.ReadFile(o.tlsRootCA)
 		if err != nil {

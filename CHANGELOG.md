@@ -7,7 +7,8 @@
   explicitly; Go's client default was already 1.2, so nothing that connected
   before stops connecting.
 
-Requires the artio-connect commit that adds read consistency to contract v2.
+Requires `github.com/xogtatech/artio-connect` v1.4.0, which adds read
+consistency to contract v2.
 
 - **Snapshot reads.** The connector declares `snapshot`. A read that asks for
   one is planned in a MongoDB snapshot session, and its plan names the cluster

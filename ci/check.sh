@@ -9,7 +9,7 @@
 #   ci/check.sh
 set -eu
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 
 # A replace is how this module was developed beside artio-connect; a

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"sync"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -16,9 +17,79 @@ import (
 // with the artio_fakestore tag — out of process. Nothing else uses it.
 type memStore struct {
 	password   string // the one a login must give, when set
-	dbs        map[string]map[string][]bson.Raw
+	state      *memState
+	pinned     int             // a snapshot view's version; -1 reads the latest
 	views      map[string]bool // "db.coll"
 	collations map[string]bool // "db.coll" with a default collation
+}
+
+// memState is every version of the deployment's documents, as a replica
+// set's history is: version i is cluster time {T: i+1}. Nothing is dropped.
+type memState struct {
+	mu       sync.RWMutex
+	versions []map[string]map[string][]bson.Raw
+}
+
+// cur is the documents this store reads: its snapshot's, or the latest.
+func (m *memStore) cur() map[string]map[string][]bson.Raw {
+	m.state.mu.RLock()
+	defer m.state.mu.RUnlock()
+	if m.pinned >= 0 {
+		return m.state.versions[m.pinned]
+	}
+
+	return m.state.versions[len(m.state.versions)-1]
+}
+
+// put replaces a collection's documents, as a new version: what the tests
+// change a deployment with.
+func (m *memStore) put(db, coll string, docs []bson.Raw) {
+	m.state.mu.Lock()
+	defer m.state.mu.Unlock()
+	last := m.state.versions[len(m.state.versions)-1]
+	next := make(map[string]map[string][]bson.Raw, len(last)+1)
+	for d, colls := range last {
+		next[d] = colls
+	}
+	colls := make(map[string][]bson.Raw, len(last[db])+1)
+	for c, ds := range last[db] {
+		colls[c] = ds
+	}
+	colls[coll] = append([]bson.Raw(nil), docs...)
+	next[db] = colls
+	m.state.versions = append(m.state.versions, next)
+}
+
+// snapshot is a view of one version, as a snapshot session is: at, or the
+// latest when at is zero.
+func (m *memStore) snapshot(ctx context.Context, at bson.Timestamp) (store, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.state.mu.RLock()
+	n := len(m.state.versions)
+	m.state.mu.RUnlock()
+	v := *m
+	switch {
+	case at.IsZero():
+		v.pinned = n - 1
+	case at.I != 0 || at.T < 1:
+		return nil, errors.New("(SnapshotTooOld) Read timestamp is older than the oldest available timestamp.")
+	case int(at.T) > n:
+		return nil, errors.New("(InvalidOptions) readConcern atClusterTime value must not be greater than the current clusterTime.")
+	default:
+		v.pinned = int(at.T) - 1
+	}
+
+	return &v, nil
+}
+
+func (m *memStore) snapshotTime() bson.Timestamp {
+	if m.pinned < 0 {
+		return bson.Timestamp{}
+	}
+
+	return bson.Timestamp{T: uint32(m.pinned + 1)}
 }
 
 func (m *memStore) login(pw string) (store, error) {
@@ -31,7 +102,7 @@ func (m *memStore) login(pw string) (store, error) {
 func (m *memStore) close(context.Context) error { return nil }
 
 func (m *memStore) describe(ctx context.Context, db, coll string) (collectionInfo, error) {
-	docs, ok := m.dbs[db][coll]
+	docs, ok := m.cur()[db][coll]
 	if !ok {
 		return collectionInfo{}, errors.New("no such collection")
 	}
@@ -80,15 +151,16 @@ func (m *memStore) find(ctx context.Context, db, coll string, q findQuery) (curs
 }
 
 func (m *memStore) matching(db, coll string, filter bson.D) ([]bson.Raw, error) {
+	all := m.cur()[db][coll]
 	if filter == nil {
-		return append([]bson.Raw(nil), m.dbs[db][coll]...), nil
+		return append([]bson.Raw(nil), all...), nil
 	}
 	f, err := bson.Marshal(filter)
 	if err != nil {
 		return nil, err
 	}
 	var out []bson.Raw
-	for _, d := range m.dbs[db][coll] {
+	for _, d := range all {
 		ok, err := matches(d, f)
 		if err != nil {
 			return nil, err
@@ -110,7 +182,7 @@ func (m *memStore) count(_ context.Context, db, coll string, filter bson.D) (int
 }
 
 func (m *memStore) idBounds(_ context.Context, db, coll string, n int) ([]bson.RawValue, error) {
-	docs := append([]bson.Raw(nil), m.dbs[db][coll]...)
+	docs := append([]bson.Raw(nil), m.cur()[db][coll]...)
 	sortByID(docs)
 	var out []bson.RawValue
 	for k := 0; k < n; k++ {
@@ -123,7 +195,7 @@ func (m *memStore) idBounds(_ context.Context, db, coll string, n int) ([]bson.R
 
 func (m *memStore) databases(context.Context) ([]string, error) {
 	var out []string
-	for db := range m.dbs {
+	for db := range m.cur() {
 		out = append(out, db)
 	}
 	sort.Strings(out)
@@ -132,7 +204,7 @@ func (m *memStore) databases(context.Context) ([]string, error) {
 
 func (m *memStore) collections(_ context.Context, db string) ([]collection, error) {
 	var out []collection
-	for name := range m.dbs[db] {
+	for name := range m.cur()[db] {
 		out = append(out, collection{name: name, view: m.views[db+"."+name], collation: m.collations[db+"."+name]})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
@@ -174,18 +246,19 @@ func memStoreFromJSON(data []byte) (*memStore, error) {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, err
 	}
-	m := &memStore{password: raw.Password, dbs: map[string]map[string][]bson.Raw{}, views: map[string]bool{},
-		collations: map[string]bool{}}
+	dbs := map[string]map[string][]bson.Raw{}
+	m := &memStore{password: raw.Password, state: &memState{versions: []map[string]map[string][]bson.Raw{dbs}},
+		pinned: -1, views: map[string]bool{}, collations: map[string]bool{}}
 	for db, colls := range raw.Databases {
-		m.dbs[db] = map[string][]bson.Raw{}
+		dbs[db] = map[string][]bson.Raw{}
 		for coll, docs := range colls {
-			m.dbs[db][coll] = []bson.Raw{}
+			dbs[db][coll] = []bson.Raw{}
 			for _, d := range docs {
 				var doc bson.Raw
 				if err := bson.UnmarshalExtJSON(d, false, &doc); err != nil {
 					return nil, err
 				}
-				m.dbs[db][coll] = append(m.dbs[db][coll], doc)
+				dbs[db][coll] = append(dbs[db][coll], doc)
 			}
 		}
 	}

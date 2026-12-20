@@ -8,7 +8,7 @@ dependency, not a derivation.
 | Module | Version | Licence | Used for |
 |---|---|---|---|
 | `go.mongodb.org/mongo-driver/v2` | v2.11.0 | Apache-2.0 | the MongoDB driver |
-| `github.com/xogtatech/artio-connect` | v1.2.0 | Apache-2.0 | the connector contract (Xogta Technologies Limited) |
+| `github.com/xogtatech/artio-connect` | v1.3.1-0.20261220145733-48e4077ca250 | Apache-2.0 | the connector contract (Xogta Technologies Limited) |
 
 `mongo-driver` is published by MongoDB, Inc. (Copyright (C) MongoDB, Inc.
 2017-present). It ships its own `THIRD-PARTY-NOTICES` file, which travels with

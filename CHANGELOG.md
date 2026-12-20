@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+Requires the artio-connect commit that adds read consistency to contract v2.
+
+- **Snapshot reads.** The connector declares `snapshot`. A read that asks for
+  one is planned in a MongoDB snapshot session, and its plan names the cluster
+  time it read at; every split, resume and pinned plan reads at that
+  `atClusterTime`, so the whole read is one point-in-time view however the
+  collection changes meanwhile. Needs a replica set or sharded cluster
+  (5.0+), and each split must start within `minSnapshotHistoryWindowInSeconds`
+  of the snapshot; otherwise the read fails, never reading later data. A read
+  that does not ask is labelled `best_effort`.
+- Tests: the conformance suite's consistency case in process against the
+  in-memory store (now versioned, as a replica set's history is) and out of
+  process against a live one-member replica set in a new CI job, with
+  updates and inserts from four goroutines while every split is part-read;
+  the standalone live job checks a snapshot read is refused with its reason.
+
 ## v0.4.0
 
 Requires `github.com/xogtatech/artio-connect` v1.2.0, which signs connector

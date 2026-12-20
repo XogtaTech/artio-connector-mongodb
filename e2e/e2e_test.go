@@ -160,6 +160,8 @@ func TestConformanceAgainstAServer(t *testing.T) {
 		connectv2.VerifyRegistration(t, "mongodb", fixtures.V2For(dbName, map[string]string{"uri": serverURI(uri, dbName)})...)
 	})
 
+	t.Run("consistency", func(t *testing.T) { consistency(ctx, t, admin, dbName, uri) })
+
 	t.Run("throughput", func(t *testing.T) { throughput(ctx, t, admin, dbName, uri) })
 
 	reg, _ := connect.Lookup("mongodb")
@@ -170,14 +172,92 @@ func TestConformanceAgainstAServer(t *testing.T) {
 }
 
 // serverURI points the fixtures' user at the test database for
-// authentication: the user is made there.
+// authentication: the user is made there. Other parameters of the URI
+// (directConnection, replicaSet) are kept.
 func serverURI(uri, db string) string {
-	base, _, _ := strings.Cut(uri, "?")
+	base, query, _ := strings.Cut(uri, "?")
 	base = strings.TrimSuffix(base, "/")
 	if i := strings.LastIndex(base, "/"); i > len("mongodb://") {
 		base = base[:i]
 	}
-	return base + "/?authSource=" + db
+	keep := []string{"authSource=" + db}
+	for _, kv := range strings.Split(query, "&") {
+		if kv != "" && !strings.HasPrefix(kv, "authSource=") {
+			keep = append(keep, kv)
+		}
+	}
+	return base + "/?" + strings.Join(keep, "&")
+}
+
+// consistency is the consistency case against the server, out of process.
+// On a replica set or sharded cluster the connector gives snapshot reads,
+// and a read of db.ledger whose splits are all part-read while two balances
+// change and two accounts open — from four goroutines at once — gives the
+// ledger as it was, then and on every reread, resume and pinned plan after.
+// On a standalone server, which has no snapshot reads, a read that requires
+// one fails at planning and says what it needs.
+func consistency(ctx context.Context, t *testing.T, admin *mongo.Client, dbName, uri string) {
+	ledger := admin.Database(dbName).Collection("ledger")
+	_ = ledger.Drop(ctx)
+	for _, d := range fixtures.LedgerDocs() {
+		if _, err := ledger.InsertOne(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var hello struct {
+		SetName string `bson:"setName"`
+		Msg     string `bson:"msg"`
+	}
+	if err := admin.Database("admin").RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}).Decode(&hello); err != nil {
+		t.Fatal(err)
+	}
+	apply := func(ctx context.Context) error {
+		var wg sync.WaitGroup
+		errs := make(chan error, 4)
+		for id, balance := range fixtures.LedgerUpdates {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := ledger.UpdateOne(ctx, bson.D{{Key: "_id", Value: id}},
+					bson.D{{Key: "$set", Value: bson.D{{Key: "balance", Value: balance}}}})
+				errs <- err
+			}()
+		}
+		for _, d := range fixtures.LedgerInserts() {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := ledger.InsertOne(ctx, d)
+				errs <- err
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	f := fixtures.Ledger(dbName, map[string]string{"uri": serverURI(uri, dbName)}, apply)
+	if hello.SetName != "" || hello.Msg == "isdbgrid" {
+		connectv2.VerifyRegistration(t, "mongodb", f)
+		return
+	}
+	reg, err := connectv2.Lookup("mongodb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = connectv2.Prepare(ctx, reg, f.Config, connectv2.ReadRequest{Consistency: connectv2.ConsistencySnapshot})
+	if err == nil || !strings.Contains(err.Error(), "a snapshot read (read concern \"snapshot\": a replica set") {
+		t.Errorf("a snapshot read of a standalone server: %v", err)
+	}
+	r, err := connectv2.Prepare(ctx, reg, f.Config, connectv2.ReadRequest{})
+	if err != nil || r.Plan.Consistency != connectv2.ConsistencyBestEffort {
+		t.Errorf("a best effort read of a standalone server: %v", err)
+	}
+	t.Log("standalone server: snapshot reads refused as they should be; the snapshot case needs a replica set")
 }
 
 func seed(ctx context.Context, t *testing.T, c *mongo.Client, dbName string) {

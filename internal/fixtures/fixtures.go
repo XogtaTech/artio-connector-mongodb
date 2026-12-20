@@ -18,7 +18,7 @@ import (
 
 // Password is the one testdata/fake.json's store accepts. It carries the
 // characters escaping changes, as the suite's own sentinel does.
-const Password = "fake p@ss/w+rd%:1"
+const Password = "fake p@ss/w+rd%:1" // #nosec G101 -- test fixture: the in-memory fake store's password
 
 // Columns of shop.people: _id, the first document's fields in its order,
 // then the rest sorted.

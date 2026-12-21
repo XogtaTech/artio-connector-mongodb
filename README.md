@@ -9,8 +9,7 @@ It is written as any third party would write a connector: this module depends
 on the published SDK, [`github.com/xogtatech/artio-connect`](https://github.com/xogtatech/artio-connect),
 and on MongoDB's official pure-Go driver, and on nothing of Artio's.
 
-**Status:** v0.4.0. Passes the artio-connect conformance suites, v1 and v2
-(experimental), in process, out of process, and against a real MongoDB 8.0 with authentication on (in CI on
+**Status:** v0.5.0. Passes the artio-connect conformance suites, v1 and v2, in process, out of process, and against a real MongoDB 8.0 with authentication on (in CI on
 every push). Run against MongoDB 8.0 on Linux and macOS through the Artio
 platform demo, and on Windows 11 as a signed `artio-connector-mongodb.exe`
 read by artio-extract (contracts v1 and v2); not yet against a replica set or
@@ -216,8 +215,8 @@ schema or `options.database`) or of every database but `admin`, `local` and
 
 ## Contract v2
 
-The connector registers through artio-connect's `connectv2` (experimental
-there), and the program offers process protocol 2 for it: a v2 platform gets
+The connector registers through artio-connect's `connectv2` (stable from
+artio-connect v1.5.0), and the program offers process protocol 2 for it: a v2 platform gets
 typed columnar batches in binary frames and can push work down; a v1 platform
 reads the same code as text rows over protocol 1. One implementation, so the
 two cannot disagree.
@@ -274,7 +273,6 @@ be named in a query and is never pushed down.
   and a non-binary default collation is one split and gives no resume tokens:
   `$gt` does not cross types.
 - A field written with a new type during the read fails it.
-- `connectv2` and process protocol 2 are experimental in artio-connect.
 
 ## Tests
 

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.5.0
 
 Requires `github.com/xogtatech/artio-connect` v1.5.0, which adds the
 reported transport to contract v2.

@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- **Every MongoDB name for a weaker TLS is the connector's own setting,
+  warned and reported.** `tlsInsecure`, `sslInsecure`,
+  `tlsAllowInvalidCertificates`, `tlsAllowInvalidHostnames`,
+  `sslAllowInvalidCertificates` and `sslAllowInvalidHostnames` now mean
+  `tls_skip_verify`; `tls=false` / `ssl=false` mean `plaintext`; and
+  `tlsDisableCertificateRevocationCheck` / `tlsDisableOCSPEndpointCheck` turn
+  revocation checking off with the certificate still verified. Each is taken
+  in the URI's query or as a connection option, in any case, is allowed (the
+  source is the customer's), and is warned on every connection with the
+  setting named and the resulting `transport=` (`tls-verified`,
+  `tls-verified-revocation-unchecked`,
+  `tls-verified-ocsp-endpoints-not-contacted`, `tls-unverified`,
+  `plaintext`). `mongodb.Transport(cfg)` reports the same for a platform
+  that compiles the connector in. Before, `sslInsecure` and its kin with
+  `tls=true`, any alias after a `;` separator, and the revocation settings
+  turned verification or revocation checking off with no warning; and
+  `tls=false` and `tlsInsecure` were refused outright.
+- **Malformed or contradictory TLS settings are refused.** A value other
+  than `true`/`false` (exactly, in the URI), a query pair that is not
+  `key=value`, and settings that disagree are refused with both named. The
+  URI's query is read with the driver's own rules, and the weakening keys
+  are removed from what the driver sees, so the connector alone decides
+  verification. `sslCertificateAuthorityFile` is refused like `tlsCAFile`.
+- Tests: every alias, spelling and separator against the driver's resulting
+  configuration and the warning; a handshake against a loopback server with
+  an untrusted certificate, completed only with the alias and then warned
+  (it completed silently before); refusals for each malformed or conflicting
+  combination.
+
 - **TLS is the default, as it is for HANA.** A connection with no TLS option
   now uses TLS 1.2 or later with the server's certificate verified (against
   `tls_root_ca`, or the system's roots), whatever the URI says. Before, it

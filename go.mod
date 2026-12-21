@@ -6,7 +6,7 @@ go 1.26.0
 // the go line above is only the oldest that can compile this.
 toolchain go1.26.12
 
-require github.com/xogtatech/artio-connect v1.4.0
+require github.com/xogtatech/artio-connect v1.5.0
 
 require golang.org/x/sys v0.50.0 // indirect
 

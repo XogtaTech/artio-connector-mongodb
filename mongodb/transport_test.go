@@ -18,6 +18,8 @@ import (
 	"time"
 
 	connect "github.com/xogtatech/artio-connect"
+	"github.com/xogtatech/artio-connect/connectv2"
+	"github.com/xogtatech/artio-connector-mongodb/internal/fixtures"
 	mopts "go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
@@ -255,5 +257,43 @@ func TestAliasHandshakeAgainstUntrustedServer(t *testing.T) {
 			t.Errorf("%s: warnings %q", c.query, warned)
 		}
 		mu.Unlock()
+	}
+}
+
+// Every plan reports the transport through the contract — the value and
+// every setting Transport gives, and a note naming the hosts — so a
+// platform records it with the read rather than finding it only in the log.
+func TestPlanReportsTheTransport(t *testing.T) {
+	useMemStore(t)
+	for _, c := range []struct {
+		opts      map[string]string
+		transport string
+		note      string
+	}{
+		{map[string]string{"uri": "h1:27017,h2:27017"}, TransportVerified, "TLS to h1:27017,h2:27017 with the server's certificate verified"},
+		{map[string]string{"uri": "h:1", "tls_skip_verify": "true"}, TransportUnverified, "without verifying"},
+		{map[string]string{"uri": "mongodb://h:1/?tlsInsecure=true"}, TransportUnverified, "without verifying"},
+		{map[string]string{"uri": "h:1", "plaintext": "true"}, TransportPlaintext, "plaintext connection to h:1"},
+		{map[string]string{"uri": "mongodb://h:1/?tlsDisableOCSPEndpointCheck=true"}, TransportNoOCSP, "OCSP"},
+	} {
+		opts := map[string]string{"user": "tester"}
+		for k, v := range c.opts {
+			opts[k] = v
+		}
+		cfg := connect.Config{Kind: Kind, Location: "shop.people", Options: opts,
+			Credential: func(context.Context) (string, error) { return fixtures.Password, nil }}
+		read, err := connectv2.Prepare(context.Background(), registration, cfg, connectv2.ReadRequest{})
+		if err != nil {
+			t.Fatalf("%v: %v", c.opts, err)
+		}
+		got := read.Plan.ReportedTransport()
+		tr, by, _ := Transport(cfg)
+		if got.Value != c.transport || tr != got.Value || strings.Join(got.Settings, ",") != strings.Join(by, ",") ||
+			!strings.Contains(got.Note, c.note) {
+			t.Errorf("%v: the plan reports %+v; Transport gives %q %q", c.opts, got, tr, by)
+		}
+		if (c.transport == TransportVerified) != (len(got.Settings) == 0) || got.Verified() != (c.transport == TransportVerified) {
+			t.Errorf("%v: settings %q, verified %v", c.opts, got.Settings, got.Verified())
+		}
 	}
 }

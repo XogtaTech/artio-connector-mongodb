@@ -128,6 +128,33 @@ func TestV2ConformanceOutOfProcess(t *testing.T) {
 	connectv2.VerifyRegistration(t, "mongodb", fixtures.V2For("shop", map[string]string{"uri": "127.0.0.1:1"})...)
 }
 
+// The transport the program reports on its plan crosses protocol 2 with the
+// setting that chose it, so a platform running it out of process records it
+// with the read as one compiling it in does.
+func TestTransportOutOfProcess(t *testing.T) {
+	t.Setenv("ARTIO_CONNECTOR_MONGODB_FAKE", fakePath)
+	reg, err := connectv2.Lookup("mongodb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for skip, want := range map[string]string{"": connectv2.TransportTLSVerified, "true": connectv2.TransportTLSUnverified} {
+		opts := map[string]string{"uri": "127.0.0.1:1", "user": "tester"}
+		if skip != "" {
+			opts["tls_skip_verify"] = skip
+		}
+		cfg := connect.Config{Kind: "mongodb", Location: "shop.people", Options: opts,
+			Credential: func(context.Context) (string, error) { return fixtures.Password, nil }}
+		read, err := connectv2.Prepare(context.Background(), reg, cfg, connectv2.ReadRequest{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := read.Plan.ReportedTransport()
+		if got.Value != want || (skip != "") != (strings.Join(got.Settings, ",") == "options.tls_skip_verify") {
+			t.Errorf("tls_skip_verify %q: the plan reports %+v, want %s", skip, got, want)
+		}
+	}
+}
+
 // The same suites, out of process, against a real server, when one is named:
 //
 //	ARTIO_MONGODB_TEST_URI=mongodb://127.0.0.1:27017/?authSource=admin

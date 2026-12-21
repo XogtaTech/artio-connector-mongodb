@@ -193,7 +193,9 @@ func (o options) applyTLS(opts *mopts.ClientOptions, host string) error {
 }
 
 func (o options) tlsConfig(base *tls.Config) (*tls.Config, error) {
-	c := &tls.Config{}
+	// Semgrep reports this whole block; the one weak line is InsecureSkipVerify below.
+	// nosemgrep: problem-based-packs.insecure-transport.go-stdlib.bypass-tls-verification.bypass-tls-verification -- verification is off only when the customer sets options.tls_skip_verify on their own MongoDB source (a customer system: their choice, warned in applyTLS)
+	c := &tls.Config{MinVersion: tls.VersionTLS12}
 	if base != nil {
 		c = base.Clone()
 	}
@@ -201,7 +203,7 @@ func (o options) tlsConfig(base *tls.Config) (*tls.Config, error) {
 		c.MinVersion = tls.VersionTLS12
 	}
 	if o.tlsSkipVerify {
-		c.InsecureSkipVerify = true // #nosec G402 -- only when the source's options.tls_skip_verify asks for it by name; the operator's choice, warned (artio-etl docs/adr/0004-deliveries-enforce-within-artios-boundary.md)
+		c.InsecureSkipVerify = true // #nosec G402 -- only when the customer sets options.tls_skip_verify on their own MongoDB source; their choice, warned in applyTLS (artio-etl docs/adr/0004-deliveries-enforce-within-artios-boundary.md)
 	}
 	if o.tlsRootCA != "" {
 		pem, err := os.ReadFile(o.tlsRootCA)

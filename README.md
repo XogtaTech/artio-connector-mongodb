@@ -139,6 +139,20 @@ The transport is one of `tls-verified`,
 `tls-verified-revocation-unchecked`, `tls-verified-ocsp-endpoints-not-contacted`,
 `tls-unverified` and `plaintext`.
 
+**A client certificate.** Name it with `tlsCertificateKeyFile` in the URI.
+The preferred form keeps no secret in the URI: the certificate and an
+unencrypted key in one owner-only (`0600`) file, readable by the user the
+connector runs as (on Linux, also named in `ARTIO_CONNECTORS_SANDBOX_READ`).
+A URI is configuration: it is copied into contracts and connection files
+and shown to whoever can read them. If the key is encrypted, its password
+can be given as `tlsCertificateKeyFilePassword` (or
+`sslClientCertificateKeyPassword`) in the URI, because the driver takes it
+there. Then every connection writes a warning naming the option, never its
+value; the value is redacted from every error the connector returns; and
+artio-run writes `REDACTED` in its place in run.json's recorded argv. Given
+with no value, twice, without `tlsCertificateKeyFile`, or with TLS turned
+off, it is refused, naming the option and not the value.
+
 A value other than `true` or `false` (in the URI, exactly as MongoDB spells
 them) is refused, as are settings that disagree (`tls_skip_verify: "false"`
 with `sslInsecure=true`, `tls=true` with `ssl=false`, plaintext with any

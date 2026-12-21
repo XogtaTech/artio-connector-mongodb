@@ -14,6 +14,10 @@ work.
 sh ci/check.sh       # gofmt, vet, race tests, mod verify, govulncheck; no MongoDB needed
 ```
 
+`ci/check.sh` needs network access to the Go module proxy (the modules
+`go.mod` pins) and to fetch and run govulncheck. Air-gapped: fill the module
+cache first, run with `GOPROXY=off`, and set `GOVULNCHECK=skip`.
+
 The same conformance suite runs over the wire against a real MongoDB when
 the `ARTIO_MONGODB_TEST_*` variables in the README are set; run it if you
 changed how values are read or how the connector talks to the server.

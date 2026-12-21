@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **A client key's password in the URI is warned about and never echoed.**
+  `tlsCertificateKeyFilePassword` (or `sslClientCertificateKeyPassword`) in
+  `options.uri` was kept silently. It is still taken (the driver decrypts
+  the key with it), and now every connection writes a warning naming the
+  option, never the value, and recommending the preferred form: an
+  unencrypted key in an owner-only file named by `tlsCertificateKeyFile`.
+  Its value is scrubbed from every error, with the user's password. Given
+  with no value, twice, without `tlsCertificateKeyFile` or with TLS turned
+  off, it is refused, naming the option.
+- CONTRIBUTING says what `ci/check.sh` needs from the network.
+
 ## v0.5.0
 
 Requires `github.com/xogtatech/artio-connect` v1.5.0, which adds the

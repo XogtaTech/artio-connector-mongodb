@@ -44,6 +44,8 @@ type options struct {
 	tlsSkipVerify       bool
 	noRevoke, noOCSP    bool     // revocation checking off, the certificate still verified
 	weakBy              []string // every setting that weakened the transport, for its warning
+	keyPasswordBy       string   // the URI option that carries the client key's password, if any
+	keyPassword         string   // its value: scrubbed from every error, never written anywhere
 	tlsRootCA           string
 	batchSize           int32
 	splitDocuments      int64
@@ -149,6 +151,9 @@ func (o options) applyTLS(opts *mopts.ClientOptions, host string) error {
 	}
 	if w := o.weakness(host); w != "" {
 		warn(w)
+	}
+	if o.keyPasswordBy != "" {
+		warn(keyPasswordWarning(o.keyPasswordBy))
 	}
 	opts.SetTLSConfig(c)
 
@@ -299,15 +304,23 @@ func columnsFor(first []string, all []string) []string {
 	return out
 }
 
-// scrubber returns a function that removes the password, in the forms a
-// driver might echo it, from an error. The connector never builds a string
-// holding it, but the driver's messages are not ours to vouch for.
-func scrubber(pw string) func(error) error {
-	if pw == "" {
+// scrubber returns a function that removes the secrets (the password, and
+// the client key's password when the URI carries one), in the forms a
+// driver might echo them, from an error. The connector never builds a
+// string holding the password, but the driver's messages are not ours to
+// vouch for, and the key's password is in the URI the driver parses.
+func scrubber(secrets ...string) func(error) error {
+	var forms []string
+	for _, pw := range secrets {
+		if pw == "" {
+			continue
+		}
+		userinfo := strings.TrimSuffix(strings.TrimPrefix(url.UserPassword("", pw).String(), ":"), "@")
+		forms = append(forms, pw, url.QueryEscape(pw), url.PathEscape(pw), userinfo, strconv.Quote(pw)[1:len(strconv.Quote(pw))-1])
+	}
+	if len(forms) == 0 {
 		return func(err error) error { return err }
 	}
-	userinfo := strings.TrimSuffix(strings.TrimPrefix(url.UserPassword("", pw).String(), ":"), "@")
-	forms := []string{pw, url.QueryEscape(pw), url.PathEscape(pw), userinfo, strconv.Quote(pw)[1 : len(strconv.Quote(pw))-1]}
 
 	return func(err error) error {
 		if err == nil {

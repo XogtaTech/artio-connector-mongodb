@@ -224,6 +224,7 @@ func plan(ctx context.Context, cfg connect.Config, req connectv2.ReadRequest) (c
 		return p, err
 	}
 	defer func() { _ = c.st.close(context.Background()) }()
+	p.Transport = c.o.planTransport()
 	fail := c.fail
 	if snapshot {
 		if err := c.atSnapshot(ctx, req.Snapshot); err != nil {

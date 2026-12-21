@@ -11,17 +11,18 @@ import (
 	"strings"
 
 	connect "github.com/xogtatech/artio-connect"
+	"github.com/xogtatech/artio-connect/connectv2"
 )
 
 // The connection's transport, as Transport reports it and every warning
 // names it (transport=...). A MongoDB source is the customer's system, so
 // each weaker choice is allowed; none is ever silent.
 const (
-	TransportVerified   = "tls-verified"
-	TransportNoRevoke   = "tls-verified-revocation-unchecked"
-	TransportNoOCSP     = "tls-verified-ocsp-endpoints-not-contacted"
-	TransportUnverified = "tls-unverified"
-	TransportPlaintext  = "plaintext"
+	TransportVerified   = connectv2.TransportTLSVerified
+	TransportNoRevoke   = connectv2.TransportTLSVerifiedRevocationUnchecked
+	TransportNoOCSP     = connectv2.TransportTLSVerifiedOCSPNotContacted
+	TransportUnverified = connectv2.TransportTLSUnverified
+	TransportPlaintext  = connectv2.TransportPlaintext
 )
 
 const (
@@ -300,10 +301,11 @@ func (o options) weakness(host string) string {
 
 // Transport reports, without connecting, the transport a connection's
 // settings come to — one of the Transport constants — and every setting
-// that weakened it, for a platform that compiles this connector in to
-// record with the read. A platform running it as its own program reads the
-// same from the warning each connection writes to its log. The error is
-// the one Open would give for settings that do not parse.
+// that weakened it. Every plan reports the same through the contract
+// (connectv2.Plan.Transport), in process or out, which is what a platform
+// records with the read; each connection also warns of a weakened one in
+// the log. The error is the one Open would give for settings that do not
+// parse.
 func Transport(cfg connect.Config) (transport string, weakenedBy []string, err error) {
 	o, err := parseOptions(cfg)
 	if err != nil {
@@ -311,4 +313,20 @@ func Transport(cfg connect.Config) (transport string, weakenedBy []string, err e
 	}
 
 	return o.transport(), append([]string(nil), o.weakBy...), nil
+}
+
+// planTransport is the transport every plan reports through the contract
+// (connectv2.Plan.Transport): what Transport gives, with a note naming the
+// hosts the URI names.
+func (o options) planTransport() *connectv2.Transport {
+	host := "the server"
+	if u, err := url.Parse(o.uri); err == nil && u.Host != "" {
+		host = u.Host
+	}
+	note := o.weakness(host)
+	if note == "" {
+		note = "TLS to " + host + " with the server's certificate verified"
+	}
+
+	return &connectv2.Transport{Value: o.transport(), Settings: append([]string(nil), o.weakBy...), Note: note}
 }

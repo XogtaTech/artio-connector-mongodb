@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+Requires `github.com/xogtatech/artio-connect` v1.5.0, which adds the
+reported transport to contract v2.
+
+- **Every plan reports its transport through the contract.** The plan's
+  `Transport` (artio-connect v1.5.0) is the transport below, every setting
+  that chose it, and a note naming the hosts, in process and out of process
+  over protocol 2, so a platform records it with the read's evidence rather
+  than finding it only in the connection's warning. `mongodb.Transport(cfg)`
+  gives the same without connecting; its constants are now artio-connect's
+  `connectv2.Transport*`, with the same values. Tests: the plan's transport
+  for verified TLS, `tls_skip_verify`, a URI alias, plaintext and the OCSP
+  setting, agreeing with `Transport`; and out of process, verified and
+  unverified across protocol 2.
+
 - **Every MongoDB name for a weaker TLS is the connector's own setting,
   warned and reported.** `tlsInsecure`, `sslInsecure`,
   `tlsAllowInvalidCertificates`, `tlsAllowInvalidHostnames`,

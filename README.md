@@ -132,9 +132,11 @@ Every connection that is not verified TLS writes one warning naming the
 host, each setting that chose it, and the transport, for example
 `mongodb: WARNING: TLS to db1:27017 without verifying the server's
 certificate (options.uri sslInsecure=true); transport=tls-unverified`. The
-platform forwards it into the run's log; a platform that compiles the
-connector in can call `mongodb.Transport(cfg)` for the same transport and
-settings to record with the read. The transport is one of `tls-verified`,
+platform forwards it into the run's log. Every plan also reports the
+transport, the settings that chose it and a note through the contract
+(`connectv2.Plan.Transport`), in process or out, which the platform records
+with the read; `mongodb.Transport(cfg)` gives the same without connecting.
+The transport is one of `tls-verified`,
 `tls-verified-revocation-unchecked`, `tls-verified-ocsp-endpoints-not-contacted`,
 `tls-unverified` and `plaintext`.
 

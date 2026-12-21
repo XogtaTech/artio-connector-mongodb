@@ -2,10 +2,29 @@
 
 ## Unreleased
 
-- **TLS 1.2 minimum, stated.** The TLS configuration built for
-  `tls_root_ca` or `tls_skip_verify` now sets TLS 1.2 as its minimum
-  explicitly; Go's client default was already 1.2, so nothing that connected
-  before stops connecting.
+- **TLS is the default, as it is for HANA.** A connection with no TLS option
+  now uses TLS 1.2 or later with the server's certificate verified (against
+  `tls_root_ca`, or the system's roots), whatever the URI says. Before, it
+  was plaintext unless the URI asked for TLS or a TLS option was set.
+- **Plaintext needs `plaintext: "true"`, and is warned.** It is the source
+  owner's choice, so it is allowed; the connector writes
+  `mongodb: WARNING: plaintext connection to HOST (options.plaintext)` to
+  standard error on every connection, which the platform forwards into the
+  run's log. `tls_skip_verify: "true"` is now warned the same way.
+  `plaintext` with `tls_skip_verify` or `tls_root_ca` is refused as a
+  contradiction, as is a value other than true or false.
+- **The URI no longer sets TLS behind the options' back.** `tls=false` /
+  `ssl=false` is refused unless `plaintext` is true (and `tls=true` with it);
+  `tlsInsecure`, `tlsAllowInvalidCertificates`, `tlsAllowInvalidHostnames`
+  and `tlsCAFile` are refused, naming `tls_skip_verify` or `tls_root_ca`.
+  A TLS configuration the URI builds (a client certificate) is kept and held
+  to TLS 1.2.
+- Tests: the connection's first bytes are a TLS ClientHello by default and
+  with `tls_skip_verify`, and a MongoDB message only with `plaintext`; each
+  weak choice warns once. CI's replica-set job now requires TLS, with a CA
+  made for the run, so the default path runs end to end against MongoDB 8.0;
+  the standalone job reads with `plaintext` and checks the warning reaches
+  the platform's log.
 
 Requires `github.com/xogtatech/artio-connect` v1.4.0, which adds read
 consistency to contract v2.

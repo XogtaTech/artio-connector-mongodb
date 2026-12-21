@@ -63,6 +63,9 @@ jobs:
       ARTIO_MONGODB_TEST_URI: mongodb://127.0.0.1:27017/?authSource=admin
       ARTIO_MONGODB_TEST_USER: root
       ARTIO_MONGODB_TEST_PASSWORD: ci-throwaway-pw
+      # The service container speaks no TLS; TLS is the connector's default,
+      # so this job reads with options.plaintext, which must warn.
+      ARTIO_MONGODB_TEST_PLAINTEXT: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -96,12 +99,15 @@ jobs:
           grep -q '^--- PASS: TestConformanceAgainstAServer ' "$RUNNER_TEMP/signed.log"
           grep -q 'signature verified (mongodb e2e' "$RUNNER_TEMP/signed.log"
           grep -q 'TCP connect only to ports \[27017\]' "$RUNNER_TEMP/signed.log"
+          grep -q 'WARNING: plaintext connection to 127.0.0.1:27017 (options.plaintext)' "$RUNNER_TEMP/signed.log"
 
   # The consistency case needs snapshot reads, which a standalone server
   # does not have: the same live test against a one-member replica set,
-  # where it must run the snapshot path (not the standalone refusal).
+  # where it must run the snapshot path (not the standalone refusal). The
+  # server requires TLS with a certificate from a CA made for this run, so
+  # this job is also the connector's default, verified TLS, end to end.
   live-replica-set:
-    name: live MongoDB 8.0 replica set
+    name: live MongoDB 8.0 replica set, TLS
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -114,21 +120,34 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
-      - name: start a one-member replica set
+      - name: start a one-member replica set that requires TLS
         run: |
-          docker run -d --name rs -p 127.0.0.1:27017:27017 mongo:8.0 --replSet rs0 --bind_ip_all
+          certs="$RUNNER_TEMP/certs"
+          mkdir -p "$certs" && cd "$certs"
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 1 -subj "/CN=artio ci throwaway CA"
+          openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\n' > san.ext
+          openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile san.ext
+          cat server.crt server.key > server.pem
+          chmod 0644 ca.pem server.pem
+          docker run -d --name rs -p 127.0.0.1:27017:27017 -v "$certs:/certs:ro" mongo:8.0 --replSet rs0 --bind_ip_all \
+            --tlsMode requireTLS --tlsCertificateKeyFile /certs/server.pem --tlsCAFile /certs/ca.pem \
+            --tlsAllowConnectionsWithoutCertificates
+          mongosh() { docker exec rs mongosh --tls --tlsCAFile /certs/ca.pem --host 127.0.0.1 "$@"; }
           for _ in $(seq 1 60); do
-            if docker exec rs mongosh --quiet --eval 'try { rs.status().ok } catch (e) { rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]}).ok }' >/dev/null 2>&1; then break; fi
+            if mongosh --quiet --eval 'try { rs.status().ok } catch (e) { rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]}).ok }' >/dev/null 2>&1; then break; fi
             sleep 1
           done
           for _ in $(seq 1 60); do
-            if [ "$(docker exec rs mongosh --quiet --eval 'db.hello().isWritablePrimary')" = "true" ]; then exit 0; fi
+            if [ "$(mongosh --quiet --eval 'db.hello().isWritablePrimary')" = "true" ]; then exit 0; fi
             sleep 1
           done
           echo "::error::the replica set did not elect a primary"
           exit 1
 
       - name: go test ./e2e/ against the replica set
+        env:
+          ARTIO_MONGODB_TEST_ROOT_CA: ${{ runner.temp }}/certs/ca.pem
         run: |
           set -o pipefail
           go test ./e2e/ -run 'TestConformanceAgainstAServer' -race -count=1 -v -timeout=300s | tee "$RUNNER_TEMP/rs.log"

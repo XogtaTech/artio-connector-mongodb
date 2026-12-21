@@ -106,11 +106,12 @@ source:
 
 | option | |
 |---|---|
-| `uri` | Required. `host:port`, a list of them, or a `mongodb://` / `mongodb+srv://` URI with any of its query options (`authSource`, `authMechanism`, `replicaSet`, `tls`, `readPreference`, …). **No user or password in it** — a URI that has one is refused, because a URI is echoed in logs and errors. |
+| `uri` | Required. `host:port`, a list of them, or a `mongodb://` / `mongodb+srv://` URI with any of its query options (`authSource`, `authMechanism`, `replicaSet`, `readPreference`, a client certificate's `tlsCertificateKeyFile`, …). **No user or password in it** — a URI that has one is refused, because a URI is echoed in logs and errors. TLS is set by the options below: `tls=false` (or `ssl=false`) is refused unless `plaintext` is `true`, and `tlsInsecure`, `tlsAllowInvalidCertificates`, `tlsAllowInvalidHostnames` and `tlsCAFile` are refused in favour of `tls_skip_verify` and `tls_root_ca`. |
 | `user` | The user to sign in as. None means no authentication. |
 | `database` | The database, when the location names only the collection (a collection name may contain dots; a database name may not). |
-| `tls_skip_verify` | `true` for TLS without checking the server's certificate. |
-| `tls_root_ca` | A PEM file of the CA that signed the server's certificate. On Linux the platform's sandbox must be told it may read it (`ARTIO_CONNECTORS_SANDBOX_READ`). |
+| `plaintext` | `true` to connect without TLS. **TLS is the default**, as it is for the HANA connector, whether or not the URI asks for it. A plaintext connection is the source owner's choice: it is allowed, and the connector writes a warning naming the host and this option to standard error on every connection, which the platform forwards into its log. Cannot be combined with the two options below. |
+| `tls_skip_verify` | `true` for TLS without checking the server's certificate. Warned in the same way. |
+| `tls_root_ca` | A PEM file of the CA that signed the server's certificate (without it, the system's roots). On Linux the platform's sandbox must be told it may read it (`ARTIO_CONNECTORS_SANDBOX_READ`). |
 | `batch_size` | Documents per round trip; the server's default otherwise. |
 | `split_documents` | Documents per `_id` range split (contract v2); 1000000 by default. |
 | `watermark` | A field to offer as the plan's watermark (contract v2): one BSON type, in every document, never null. |
@@ -259,8 +260,12 @@ real MongoDB, where it also logs v1 against v2 read throughput:
 
 ```sh
 ARTIO_MONGODB_TEST_URI='mongodb://127.0.0.1:27017/?authSource=admin' \
-ARTIO_MONGODB_TEST_USER=root ARTIO_MONGODB_TEST_PASSWORD=... go test ./e2e/
+ARTIO_MONGODB_TEST_USER=root ARTIO_MONGODB_TEST_PASSWORD=... \
+ARTIO_MONGODB_TEST_PLAINTEXT=true go test ./e2e/
 ```
+
+For a server with TLS, set `ARTIO_MONGODB_TEST_ROOT_CA` to its CA's PEM file
+instead of `ARTIO_MONGODB_TEST_PLAINTEXT`.
 
 (it creates and drops a database `shop_artio_test` and a user `tester` there).
 The out-of-process tests build this program with `-tags artio_fakestore`, which
@@ -280,8 +285,14 @@ Every push and pull request (`.github/workflows/ci.yml`):
   test skips. It then runs again with the program signed by a throwaway key,
   its manifest allowing TCP port 27017 only, under artio-connect's strict
   sandbox (`ARTIO_MONGODB_TEST_SIGNED=1`, `ARTIO_CONNECTORS_SANDBOX=strict`).
+- The live job's server speaks no TLS, so it reads with `plaintext: "true"`
+  (`ARTIO_MONGODB_TEST_PLAINTEXT=true`), and the signed run checks the
+  plaintext warning reaches the platform's log.
 - The replica-set job: the same test against a one-member MongoDB 8.0
-  replica set, where the consistency case runs as a snapshot read — every
+  replica set that requires TLS, with a certificate from a CA made for the
+  run (`ARTIO_MONGODB_TEST_ROOT_CA`, passed as `tls_root_ca`): the
+  connector's default, verified TLS, end to end. The consistency case runs
+  there as a snapshot read — every
   split part-read while four goroutines update and insert, then reread,
   resumed and replanned at the same snapshot.
 - On Linux, every out-of-process test runs in artio-connect's sandbox, which

@@ -31,6 +31,7 @@ import (
 
 	connect "github.com/xogtatech/artio-connect"
 	"github.com/xogtatech/artio-connect/connectv2"
+	mopts "go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 // Kind is what a contract names to read MongoDB.
@@ -39,6 +40,7 @@ const Kind = "mongodb"
 // options are the connector's settings, from Config.Options.
 type options struct {
 	uri, database, user string
+	plaintext           bool
 	tlsSkipVerify       bool
 	tlsRootCA           string
 	batchSize           int32
@@ -47,7 +49,7 @@ type options struct {
 }
 
 var known = map[string]bool{
-	"uri": true, "database": true, "user": true,
+	"uri": true, "database": true, "user": true, "plaintext": true,
 	"tls_skip_verify": true, "tls_root_ca": true, "batch_size": true,
 	"split_documents": true, "watermark": true,
 }
@@ -65,7 +67,7 @@ func parseOptions(cfg connect.Config) (options, error) {
 	if len(bad) > 0 {
 		sort.Strings(bad)
 		return options{}, fmt.Errorf("mongodb: unknown option %s; this connector takes uri, database, "+
-			"user, tls_skip_verify, tls_root_ca, batch_size, split_documents and watermark", strings.Join(bad, ", "))
+			"user, plaintext, tls_skip_verify, tls_root_ca, batch_size, split_documents and watermark", strings.Join(bad, ", "))
 	}
 	get := func(k string) string { return strings.TrimSpace(cfg.Options[k]) }
 	o := options{uri: get("uri"), database: get("database"), user: get("user"), tlsRootCA: get("tls_root_ca"),
@@ -79,18 +81,32 @@ func parseOptions(cfg connect.Config) (options, error) {
 	// The password is the credential and nothing else: a URI that carries
 	// one puts it in every log line and error that echoes the URI. Refused
 	// whole, and without echoing it.
-	if u, err := url.Parse(o.uri); err != nil {
+	u, err := url.Parse(o.uri)
+	if err != nil {
 		return options{}, errors.New("mongodb: options.uri does not parse as a URI")
-	} else if u.User != nil {
+	}
+	if u.User != nil {
 		return options{}, errors.New("mongodb: options.uri names a user; put the user in options.user " +
 			"and the password in the connection's credential, never in the URI")
 	}
-	if v := get("tls_skip_verify"); v != "" {
-		skip, err := strconv.ParseBool(v)
-		if err != nil {
-			return options{}, fmt.Errorf("mongodb: options.tls_skip_verify is %q; use true or false", v)
+	for _, b := range []struct {
+		name string
+		to   *bool
+	}{{"plaintext", &o.plaintext}, {"tls_skip_verify", &o.tlsSkipVerify}} {
+		if v := get(b.name); v != "" {
+			x, err := strconv.ParseBool(v)
+			if err != nil {
+				return options{}, fmt.Errorf("mongodb: options.%s is %q; use true or false", b.name, v)
+			}
+			*b.to = x
 		}
-		o.tlsSkipVerify = skip
+	}
+	if o.plaintext && (o.tlsSkipVerify || o.tlsRootCA != "") {
+		return options{}, errors.New("mongodb: options.plaintext is true, and options.tls_skip_verify or " +
+			"options.tls_root_ca configures TLS; choose one")
+	}
+	if err := checkURITLS(u.Query(), o.plaintext); err != nil {
+		return options{}, err
 	}
 	if v := get("batch_size"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 32)
@@ -110,13 +126,82 @@ func parseOptions(cfg connect.Config) (options, error) {
 	return o, nil
 }
 
-func (o options) tlsConfig() (*tls.Config, error) {
-	if !o.tlsSkipVerify && o.tlsRootCA == "" {
-		return nil, nil
+// checkURITLS holds the URI's own TLS parameters to the connector's
+// options, so that TLS is decided in one place. tls=false (or ssl=false) is
+// how a URI turns TLS off; here that needs options.plaintext, and
+// plaintext with tls=true is a contradiction. The URI's ways of weakening
+// verification or naming a CA would be silently overridden by the
+// connector's TLS settings, so they are refused with the option to use.
+// Other TLS parameters (a client certificate, say) are the driver's and
+// are kept.
+func checkURITLS(q url.Values, plaintext bool) error {
+	for k, vs := range q {
+		switch strings.ToLower(k) {
+		case "tls", "ssl":
+			for _, v := range vs {
+				on, err := strconv.ParseBool(v)
+				switch {
+				case err != nil:
+					return fmt.Errorf("mongodb: options.uri has %s=%q; use true or false", k, v)
+				case !on && !plaintext:
+					return fmt.Errorf("mongodb: options.uri has %s=false; TLS is on unless options.plaintext is true", k)
+				case on && plaintext:
+					return fmt.Errorf("mongodb: options.plaintext is true and options.uri has %s=true; choose one", k)
+				}
+			}
+		case "tlsinsecure", "tlsallowinvalidcertificates", "tlsallowinvalidhostnames":
+			return fmt.Errorf("mongodb: options.uri has %s; use options.tls_skip_verify, which is recorded and warned", k)
+		case "tlscafile":
+			return fmt.Errorf("mongodb: options.uri has %s; use options.tls_root_ca", k)
+		}
 	}
-	c := &tls.Config{
-		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: o.tlsSkipVerify, // #nosec G402 -- only when the source's options.tls_skip_verify asks for it by name; the operator's choice (artio-etl docs/adr/0004-deliveries-enforce-within-artios-boundary.md)
+
+	return nil
+}
+
+// warn tells the platform about a weak choice the connection made. It goes
+// to standard error, which a platform running this connector as its own
+// program forwards into its log, prefixed with the connector's name, and
+// which a platform that compiles it in writes to its own. A variable for the
+// tests.
+var warn = func(msg string) { fmt.Fprintln(os.Stderr, "mongodb: WARNING: "+msg) }
+
+// applyTLS makes TLS the default. With options.plaintext the connection is
+// plaintext, as the source's owner chose, and says so; otherwise TLS 1.2 or
+// later is used whether or not the URI asked for it, with the server's
+// certificate verified unless options.tls_skip_verify says not to, which is
+// also said. A TLS configuration the URI built (a client certificate) is
+// kept and tightened, not replaced.
+func (o options) applyTLS(opts *mopts.ClientOptions, host string) error {
+	if o.plaintext {
+		if opts.TLSConfig != nil {
+			return errors.New("mongodb: options.plaintext is true, and options.uri turns TLS on; choose one")
+		}
+		warn("plaintext connection to " + host + " (options.plaintext): rows and credentials cross the network unencrypted")
+		return nil
+	}
+	c, err := o.tlsConfig(opts.TLSConfig)
+	if err != nil {
+		return err
+	}
+	if o.tlsSkipVerify {
+		warn("TLS to " + host + " without verifying the server's certificate (options.tls_skip_verify)")
+	}
+	opts.SetTLSConfig(c)
+
+	return nil
+}
+
+func (o options) tlsConfig(base *tls.Config) (*tls.Config, error) {
+	c := &tls.Config{}
+	if base != nil {
+		c = base.Clone()
+	}
+	if c.MinVersion < tls.VersionTLS12 {
+		c.MinVersion = tls.VersionTLS12
+	}
+	if o.tlsSkipVerify {
+		c.InsecureSkipVerify = true // #nosec G402 -- only when the source's options.tls_skip_verify asks for it by name; the operator's choice, warned (artio-etl docs/adr/0004-deliveries-enforce-within-artios-boundary.md)
 	}
 	if o.tlsRootCA != "" {
 		pem, err := os.ReadFile(o.tlsRootCA)
@@ -177,14 +262,19 @@ func namespace(cfg connect.Config, o options) (string, string, error) {
 //	                       with Options["database"]
 //	Options["uri"]         host:port, a list of them, or a mongodb:// or
 //	                       mongodb+srv:// URI — with any of its options,
-//	                       authSource and tls among them, and without a
-//	                       user or password. Required.
+//	                       authSource among them, and without a user or
+//	                       password. tls=false needs Options["plaintext"];
+//	                       tlsInsecure, tlsAllowInvalid* and tlsCAFile are
+//	                       refused in favour of the options below. Required.
 //	Options["database"]    the database, when Location names only the
 //	                       collection.
 //	Options["user"]        the user to sign in as; none means no
 //	                       authentication.
+//	Options["plaintext"]   "true" for no TLS. TLS is the default, whatever
+//	                       the URI says; a plaintext connection is
+//	                       warned about on every connection.
 //	Options["tls_skip_verify"]  "true" for TLS without checking the
-//	                       server's certificate.
+//	                       server's certificate; warned likewise.
 //	Options["tls_root_ca"] a PEM file of the CA that signed the server's
 //	                       certificate.
 //	Options["batch_size"]  documents per round trip; the server's default

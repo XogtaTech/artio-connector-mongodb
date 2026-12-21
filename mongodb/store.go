@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -106,12 +107,8 @@ func dialServer(ctx context.Context, o options, pw string) (store, error) {
 		}
 		opts.SetAuth(cred)
 	}
-	tc, err := o.tlsConfig()
-	if err != nil {
+	if err := o.applyTLS(opts, strings.Join(opts.Hosts, ",")); err != nil {
 		return nil, err
-	}
-	if tc != nil {
-		opts.SetTLSConfig(tc)
 	}
 	if err := opts.Validate(); err != nil {
 		return nil, fmt.Errorf("mongodb: options.uri: %w", err)

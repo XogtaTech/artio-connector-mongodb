@@ -35,9 +35,11 @@ user can read. In scope:
 - **A credential accepted where it must be refused.** A `uri` carrying a
   password, or an option the connector does not know, is refused; a way past
   that check is in scope.
-- **TLS downgrade.** When TLS is in use the server's certificate is verified
-  unless `tls_skip_verify: "true"` says otherwise; a change that turns
-  verification off by default is a vulnerability.
+- **TLS downgrade.** TLS is on by default, and the server's certificate is
+  verified, unless the connection says `plaintext: "true"` or
+  `tls_skip_verify: "true"`, each of which is warned on every connection. A
+  way to reach the server without TLS, or without verification, that no such
+  option asked for — a URI parameter included — is a vulnerability.
 - **Reading other than what the contract named**: a different database or
   collection than the location, or a query the connector was not asked to run.
 - **Unbounded resource use from server data**: a document or column set that

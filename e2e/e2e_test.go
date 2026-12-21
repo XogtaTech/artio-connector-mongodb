@@ -8,6 +8,8 @@ package e2e
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -56,7 +58,12 @@ func TestMain(m *testing.M) {
 	// nothing outside its own directory and the system's; the hermetic
 	// store's file is granted as an operator grants a TLS CA file.
 	if os.Getenv(process.SandboxReadEnv) == "" {
-		_ = os.Setenv(process.SandboxReadEnv, fakePath)
+		read := fakePath
+		// The test server's CA, for a server that speaks TLS.
+		if ca := os.Getenv("ARTIO_MONGODB_TEST_ROOT_CA"); ca != "" {
+			read += string(os.PathListSeparator) + ca
+		}
+		_ = os.Setenv(process.SandboxReadEnv, read)
 	}
 	// ARTIO_MONGODB_TEST_SIGNED=1 runs everything as a platform that trusts
 	// one key would: the program signed with a throwaway key, network
@@ -136,6 +143,17 @@ func TestConformanceAgainstAServer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 	opts := mopts.Client().ApplyURI(uri)
+	if ca := os.Getenv("ARTIO_MONGODB_TEST_ROOT_CA"); ca != "" {
+		pem, err := os.ReadFile(ca)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			t.Fatal("ARTIO_MONGODB_TEST_ROOT_CA holds no certificate")
+		}
+		opts.SetTLSConfig(&tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12})
+	}
 	if u := os.Getenv("ARTIO_MONGODB_TEST_USER"); u != "" {
 		opts.SetAuth(mopts.Credential{Username: u, Password: os.Getenv("ARTIO_MONGODB_TEST_PASSWORD"), AuthSource: "admin"})
 	}
@@ -152,12 +170,12 @@ func TestConformanceAgainstAServer(t *testing.T) {
 	}()
 
 	// The fixtures name database "shop"; the server's copy is shop_artio_test.
-	fx := fixtures.For(map[string]string{"uri": serverURI(uri, dbName)})
+	fx := fixtures.For(serverOptions(uri, dbName))
 	fx[0].Config.Location = dbName + ".people"
 	fx[1].Config.Options["database"] = dbName
 	connect.VerifyRegistration(t, "mongodb", fx...)
 	t.Run("v2", func(t *testing.T) {
-		connectv2.VerifyRegistration(t, "mongodb", fixtures.V2For(dbName, map[string]string{"uri": serverURI(uri, dbName)})...)
+		connectv2.VerifyRegistration(t, "mongodb", fixtures.V2For(dbName, serverOptions(uri, dbName))...)
 	})
 
 	t.Run("consistency", func(t *testing.T) { consistency(ctx, t, admin, dbName, uri) })
@@ -169,6 +187,26 @@ func TestConformanceAgainstAServer(t *testing.T) {
 	if err != nil || len(keys) != 1 || strings.Join(keys[0].NotNull, ",") != "_id,name" {
 		t.Errorf("keys with a validator: %+v %v", keys, err)
 	}
+}
+
+// serverOptions are the connector's options for the test server: its URI
+// (serverURI), and how it is reached. TLS is the connector's default, so a
+// server with TLS names its CA (ARTIO_MONGODB_TEST_ROOT_CA), and one
+// without needs ARTIO_MONGODB_TEST_PLAINTEXT=true, which becomes
+// options.plaintext. Extra options follow as name, value pairs.
+func serverOptions(uri, db string, extra ...string) map[string]string {
+	o := map[string]string{"uri": serverURI(uri, db)}
+	if ca := os.Getenv("ARTIO_MONGODB_TEST_ROOT_CA"); ca != "" {
+		o["tls_root_ca"] = ca
+	}
+	if v := os.Getenv("ARTIO_MONGODB_TEST_PLAINTEXT"); v != "" {
+		o["plaintext"] = v
+	}
+	for i := 0; i+1 < len(extra); i += 2 {
+		o[extra[i]] = extra[i+1]
+	}
+
+	return o
 }
 
 // serverURI points the fixtures' user at the test database for
@@ -240,7 +278,7 @@ func consistency(ctx context.Context, t *testing.T, admin *mongo.Client, dbName,
 		}
 		return nil
 	}
-	f := fixtures.Ledger(dbName, map[string]string{"uri": serverURI(uri, dbName)}, apply)
+	f := fixtures.Ledger(dbName, serverOptions(uri, dbName), apply)
 	if hello.SetName != "" || hello.Msg == "isdbgrid" {
 		connectv2.VerifyRegistration(t, "mongodb", f)
 		return
@@ -324,7 +362,7 @@ func throughput(ctx context.Context, t *testing.T, admin *mongo.Client, dbName, 
 			batch = batch[:0]
 		}
 	}
-	cfg := fixtures.For(map[string]string{"uri": serverURI(uri, dbName), "split_documents": fmt.Sprint(n / 4)})[0].Config
+	cfg := fixtures.For(serverOptions(uri, dbName, "split_documents", fmt.Sprint(n/4)))[0].Config
 	cfg.Location = dbName + ".bench"
 	report := func(what string, rows int, start time.Time) {
 		d := time.Since(start)

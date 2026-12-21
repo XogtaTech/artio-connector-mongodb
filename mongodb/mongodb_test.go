@@ -98,12 +98,20 @@ func zero() float64 { return 0 }
 
 func TestOptions(t *testing.T) {
 	bad := map[string]map[string]string{
-		"names a user":       {"uri": "mongodb://u:secret@h:1"},
-		"not supported":      {"uri": "h:1", "query": "{}"},
-		"unknown option":     {"uri": "h:1", "password": "x"},
-		"options.uri is":     {},
-		"tls_skip_verify is": {"uri": "h:1", "tls_skip_verify": "maybe"},
-		"batch_size is":      {"uri": "h:1", "batch_size": "0"},
+		"names a user":                {"uri": "mongodb://u:secret@h:1"},
+		"not supported":               {"uri": "h:1", "query": "{}"},
+		"unknown option":              {"uri": "h:1", "password": "x"},
+		"options.uri is":              {},
+		"tls_skip_verify is":          {"uri": "h:1", "tls_skip_verify": "maybe"},
+		"batch_size is":               {"uri": "h:1", "batch_size": "0"},
+		"plaintext is":                {"uri": "h:1", "plaintext": "off"},
+		"choose one":                  {"uri": "h:1", "plaintext": "true", "tls_skip_verify": "true"},
+		"TLS is on unless":            {"uri": "mongodb://h:1/?tls=false"},
+		"ssl=false; TLS":              {"uri": "mongodb://h:1/?ssl=false"},
+		"tls=true; choose":            {"uri": "mongodb://h:1/?tls=true", "plaintext": "true"},
+		"tls=\"yes\"":                 {"uri": "mongodb://h:1/?tls=yes"},
+		"use options.tls_skip_verify": {"uri": "mongodb://h:1/?tlsInsecure=true"},
+		"use options.tls_root_ca":     {"uri": "mongodb://h:1/?tlsCAFile=/ca.pem"},
 	}
 	for want, opts := range bad {
 		_, err := parseOptions(connect.Config{Options: opts})

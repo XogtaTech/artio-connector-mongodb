@@ -37,9 +37,13 @@ user can read. In scope:
   that check is in scope.
 - **TLS downgrade.** TLS is on by default, and the server's certificate is
   verified, unless the connection says `plaintext: "true"` or
-  `tls_skip_verify: "true"`, each of which is warned on every connection. A
-  way to reach the server without TLS, or without verification, that no such
-  option asked for — a URI parameter included — is a vulnerability.
+  `tls_skip_verify: "true"` — or one of MongoDB's own names for them
+  (`tls=false`, `tlsInsecure`, `sslInsecure`, `tls`/`sslAllowInvalid*`, and
+  `tlsDisable*` for revocation checking), in the URI or the options, in any
+  case — each of which is warned on every connection with the setting named
+  and the resulting `transport=`. A way to reach the server without TLS,
+  without verification or without revocation checking that is not warned —
+  a URI parameter or separator included — is a vulnerability.
 - **Reading other than what the contract named**: a different database or
   collection than the location, or a query the connector was not asked to run.
 - **Unbounded resource use from server data**: a document or column set that

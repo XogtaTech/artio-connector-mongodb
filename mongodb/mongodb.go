@@ -42,6 +42,8 @@ type options struct {
 	uri, database, user string
 	plaintext           bool
 	tlsSkipVerify       bool
+	noRevoke, noOCSP    bool     // revocation checking off, the certificate still verified
+	weakBy              []string // every setting that weakened the transport, for its warning
 	tlsRootCA           string
 	batchSize           int32
 	splitDocuments      int64
@@ -60,14 +62,15 @@ func parseOptions(cfg connect.Config) (options, error) {
 		if k == "query" {
 			return options{}, errors.New("mongodb: options.query is not supported; a collection is read whole")
 		}
-		if !known[k] {
+		if !known[k] && !isTLSAlias(strings.ToLower(k)) {
 			bad = append(bad, k)
 		}
 	}
 	if len(bad) > 0 {
 		sort.Strings(bad)
 		return options{}, fmt.Errorf("mongodb: unknown option %s; this connector takes uri, database, "+
-			"user, plaintext, tls_skip_verify, tls_root_ca, batch_size, split_documents and watermark", strings.Join(bad, ", "))
+			"user, plaintext, tls_skip_verify, tls_root_ca, batch_size, split_documents and watermark "+
+			"(and MongoDB's own TLS option names, such as tls or tlsInsecure)", strings.Join(bad, ", "))
 	}
 	get := func(k string) string { return strings.TrimSpace(cfg.Options[k]) }
 	o := options{uri: get("uri"), database: get("database"), user: get("user"), tlsRootCA: get("tls_root_ca"),
@@ -89,23 +92,7 @@ func parseOptions(cfg connect.Config) (options, error) {
 		return options{}, errors.New("mongodb: options.uri names a user; put the user in options.user " +
 			"and the password in the connection's credential, never in the URI")
 	}
-	for _, b := range []struct {
-		name string
-		to   *bool
-	}{{"plaintext", &o.plaintext}, {"tls_skip_verify", &o.tlsSkipVerify}} {
-		if v := get(b.name); v != "" {
-			x, err := strconv.ParseBool(v)
-			if err != nil {
-				return options{}, fmt.Errorf("mongodb: options.%s is %q; use true or false", b.name, v)
-			}
-			*b.to = x
-		}
-	}
-	if o.plaintext && (o.tlsSkipVerify || o.tlsRootCA != "") {
-		return options{}, errors.New("mongodb: options.plaintext is true, and options.tls_skip_verify or " +
-			"options.tls_root_ca configures TLS; choose one")
-	}
-	if err := checkURITLS(u.Query(), o.plaintext); err != nil {
+	if o.uri, err = decideTLS(&o, cfg.Options, o.uri); err != nil {
 		return options{}, err
 	}
 	if v := get("batch_size"); v != "" {
@@ -126,39 +113,6 @@ func parseOptions(cfg connect.Config) (options, error) {
 	return o, nil
 }
 
-// checkURITLS holds the URI's own TLS parameters to the connector's
-// options, so that TLS is decided in one place. tls=false (or ssl=false) is
-// how a URI turns TLS off; here that needs options.plaintext, and
-// plaintext with tls=true is a contradiction. The URI's ways of weakening
-// verification or naming a CA would be silently overridden by the
-// connector's TLS settings, so they are refused with the option to use.
-// Other TLS parameters (a client certificate, say) are the driver's and
-// are kept.
-func checkURITLS(q url.Values, plaintext bool) error {
-	for k, vs := range q {
-		switch strings.ToLower(k) {
-		case "tls", "ssl":
-			for _, v := range vs {
-				on, err := strconv.ParseBool(v)
-				switch {
-				case err != nil:
-					return fmt.Errorf("mongodb: options.uri has %s=%q; use true or false", k, v)
-				case !on && !plaintext:
-					return fmt.Errorf("mongodb: options.uri has %s=false; TLS is on unless options.plaintext is true", k)
-				case on && plaintext:
-					return fmt.Errorf("mongodb: options.plaintext is true and options.uri has %s=true; choose one", k)
-				}
-			}
-		case "tlsinsecure", "tlsallowinvalidcertificates", "tlsallowinvalidhostnames":
-			return fmt.Errorf("mongodb: options.uri has %s; use options.tls_skip_verify, which is recorded and warned", k)
-		case "tlscafile":
-			return fmt.Errorf("mongodb: options.uri has %s; use options.tls_root_ca", k)
-		}
-	}
-
-	return nil
-}
-
 // warn tells the platform about a weak choice the connection made. It goes
 // to standard error, which a platform running this connector as its own
 // program forwards into its log, prefixed with the connector's name, and
@@ -166,26 +120,35 @@ func checkURITLS(q url.Values, plaintext bool) error {
 // tests.
 var warn = func(msg string) { fmt.Fprintln(os.Stderr, "mongodb: WARNING: "+msg) }
 
-// applyTLS makes TLS the default. With options.plaintext the connection is
-// plaintext, as the source's owner chose, and says so; otherwise TLS 1.2 or
-// later is used whether or not the URI asked for it, with the server's
-// certificate verified unless options.tls_skip_verify says not to, which is
-// also said. A TLS configuration the URI built (a client certificate) is
-// kept and tightened, not replaced.
+// applyTLS makes TLS the default. With plaintext (options.plaintext, or
+// tls=false) the connection is plaintext, as the source's owner chose, and
+// says so; otherwise TLS 1.2 or later is used whether or not the URI asked
+// for it, with the server's certificate verified unless a setting says not
+// to (options.tls_skip_verify, or one of MongoDB's names for it), which is
+// also said, as is revocation checking turned off. Every such warning names
+// the settings and the transport (decideTLS, transport.go). A TLS
+// configuration the URI built (a client certificate) is kept and
+// tightened, not replaced.
 func (o options) applyTLS(opts *mopts.ClientOptions, host string) error {
 	if o.plaintext {
 		if opts.TLSConfig != nil {
-			return errors.New("mongodb: options.plaintext is true, and options.uri turns TLS on; choose one")
+			return fmt.Errorf("mongodb: %s turns TLS off, and options.uri turns TLS on; choose one", o.weakBy[0])
 		}
-		warn("plaintext connection to " + host + " (options.plaintext): rows and credentials cross the network unencrypted")
+		warn(o.weakness(host))
 		return nil
 	}
 	c, err := o.tlsConfig(opts.TLSConfig)
 	if err != nil {
 		return err
 	}
-	if o.tlsSkipVerify {
-		warn("TLS to " + host + " without verifying the server's certificate (options.tls_skip_verify)")
+	if o.noRevoke {
+		opts.SetDisableCertificateRevocationCheck(true)
+	}
+	if o.noOCSP {
+		opts.SetDisableOCSPEndpointCheck(true)
+	}
+	if w := o.weakness(host); w != "" {
+		warn(w)
 	}
 	opts.SetTLSConfig(c)
 
@@ -194,7 +157,7 @@ func (o options) applyTLS(opts *mopts.ClientOptions, host string) error {
 
 func (o options) tlsConfig(base *tls.Config) (*tls.Config, error) {
 	// Semgrep reports this whole block; the one weak line is InsecureSkipVerify below.
-	// nosemgrep: problem-based-packs.insecure-transport.go-stdlib.bypass-tls-verification.bypass-tls-verification -- verification is off only when the customer sets options.tls_skip_verify on their own MongoDB source (a customer system: their choice, warned in applyTLS)
+	// nosemgrep: problem-based-packs.insecure-transport.go-stdlib.bypass-tls-verification.bypass-tls-verification -- verification is off only when the customer sets options.tls_skip_verify or one of MongoDB's aliases for it on their own MongoDB source (a customer system: their choice, warned in applyTLS)
 	c := &tls.Config{MinVersion: tls.VersionTLS12}
 	if base != nil {
 		c = base.Clone()
@@ -202,9 +165,9 @@ func (o options) tlsConfig(base *tls.Config) (*tls.Config, error) {
 	if c.MinVersion < tls.VersionTLS12 {
 		c.MinVersion = tls.VersionTLS12
 	}
-	if o.tlsSkipVerify {
-		c.InsecureSkipVerify = true // #nosec G402 -- only when the customer sets options.tls_skip_verify on their own MongoDB source; their choice, warned in applyTLS (artio-etl docs/adr/0004-deliveries-enforce-within-artios-boundary.md)
-	}
+	// Decided here and only here: whatever the driver built from the URI,
+	// verification is off exactly when decideTLS said so.
+	c.InsecureSkipVerify = o.tlsSkipVerify // #nosec G402 -- off only when the customer sets options.tls_skip_verify (or MongoDB's tlsInsecure and its aliases) on their own MongoDB source; their choice, warned and named in applyTLS (artio-etl docs/adr/0004-deliveries-enforce-within-artios-boundary.md)
 	if o.tlsRootCA != "" {
 		pem, err := os.ReadFile(o.tlsRootCA)
 		if err != nil {
@@ -265,9 +228,11 @@ func namespace(cfg connect.Config, o options) (string, string, error) {
 //	Options["uri"]         host:port, a list of them, or a mongodb:// or
 //	                       mongodb+srv:// URI — with any of its options,
 //	                       authSource among them, and without a user or
-//	                       password. tls=false needs Options["plaintext"];
-//	                       tlsInsecure, tlsAllowInvalid* and tlsCAFile are
-//	                       refused in favour of the options below. Required.
+//	                       password. Its TLS settings count as the options
+//	                       below: tls=false (or ssl=false) as plaintext,
+//	                       tlsInsecure, sslInsecure and tls/sslAllowInvalid*
+//	                       as tls_skip_verify, each warned; tlsCAFile is
+//	                       refused in favour of tls_root_ca. Required.
 //	Options["database"]    the database, when Location names only the
 //	                       collection.
 //	Options["user"]        the user to sign in as; none means no
@@ -276,7 +241,9 @@ func namespace(cfg connect.Config, o options) (string, string, error) {
 //	                       the URI says; a plaintext connection is
 //	                       warned about on every connection.
 //	Options["tls_skip_verify"]  "true" for TLS without checking the
-//	                       server's certificate; warned likewise.
+//	                       server's certificate; warned likewise. MongoDB's
+//	                       own names (tls, tlsInsecure, ...) are taken here
+//	                       too, in any case, and mean the same.
 //	Options["tls_root_ca"] a PEM file of the CA that signed the server's
 //	                       certificate.
 //	Options["batch_size"]  documents per round trip; the server's default

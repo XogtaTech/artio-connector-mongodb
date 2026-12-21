@@ -106,7 +106,7 @@ source:
 
 | option | |
 |---|---|
-| `uri` | Required. `host:port`, a list of them, or a `mongodb://` / `mongodb+srv://` URI with any of its query options (`authSource`, `authMechanism`, `replicaSet`, `readPreference`, a client certificate's `tlsCertificateKeyFile`, …). **No user or password in it** — a URI that has one is refused, because a URI is echoed in logs and errors. TLS is set by the options below: `tls=false` (or `ssl=false`) is refused unless `plaintext` is `true`, and `tlsInsecure`, `tlsAllowInvalidCertificates`, `tlsAllowInvalidHostnames` and `tlsCAFile` are refused in favour of `tls_skip_verify` and `tls_root_ca`. |
+| `uri` | Required. `host:port`, a list of them, or a `mongodb://` / `mongodb+srv://` URI with any of its query options (`authSource`, `authMechanism`, `replicaSet`, `readPreference`, a client certificate's `tlsCertificateKeyFile`, …). **No user or password in it** — a URI that has one is refused, because a URI is echoed in logs and errors. Its TLS settings are read as the options below, never applied behind them: see **TLS settings** under this table. `tlsCAFile` / `sslCertificateAuthorityFile` are refused in favour of `tls_root_ca`. |
 | `user` | The user to sign in as. None means no authentication. |
 | `database` | The database, when the location names only the collection (a collection name may contain dots; a database name may not). |
 | `plaintext` | `true` to connect without TLS. **TLS is the default**, as it is for the HANA connector, whether or not the URI asks for it. A plaintext connection is the source owner's choice: it is allowed, and the connector writes a warning naming the host and this option to standard error on every connection, which the platform forwards into its log. Cannot be combined with the two options below. |
@@ -115,6 +115,36 @@ source:
 | `batch_size` | Documents per round trip; the server's default otherwise. |
 | `split_documents` | Documents per `_id` range split (contract v2); 1000000 by default. |
 | `watermark` | A field to offer as the plan's watermark (contract v2): one BSON type, in every document, never null. |
+
+**TLS settings.** MongoDB has its own names for the two TLS options above,
+and the connector takes each of them, in the URI's query or as an option of
+the connection, in any case, as meaning the same thing — allowed, because a
+MongoDB source is the customer's system, and never silent:
+
+| setting | is read as |
+|---|---|
+| `tls=false`, `ssl=false` | `plaintext: "true"` |
+| `tlsInsecure`, `sslInsecure`, `tlsAllowInvalidCertificates`, `tlsAllowInvalidHostnames`, `sslAllowInvalidCertificates`, `sslAllowInvalidHostnames` (`=true`) | `tls_skip_verify: "true"` (Go's TLS cannot skip only the host name, so the certificate goes unchecked) |
+| `tlsDisableCertificateRevocationCheck=true` | TLS, certificate verified, revocation not checked |
+| `tlsDisableOCSPEndpointCheck=true` | TLS, certificate verified, OCSP responders not asked |
+
+Every connection that is not verified TLS writes one warning naming the
+host, each setting that chose it, and the transport, for example
+`mongodb: WARNING: TLS to db1:27017 without verifying the server's
+certificate (options.uri sslInsecure=true); transport=tls-unverified`. The
+platform forwards it into the run's log; a platform that compiles the
+connector in can call `mongodb.Transport(cfg)` for the same transport and
+settings to record with the read. The transport is one of `tls-verified`,
+`tls-verified-revocation-unchecked`, `tls-verified-ocsp-endpoints-not-contacted`,
+`tls-unverified` and `plaintext`.
+
+A value other than `true` or `false` (in the URI, exactly as MongoDB spells
+them) is refused, as are settings that disagree (`tls_skip_verify: "false"`
+with `sslInsecure=true`, `tls=true` with `ssl=false`, plaintext with any
+setting that configures TLS). The URI's query is read as the driver reads it
+(`&` and `;` separators, percent-decoded names), and the settings that
+weaken verification are taken out of the URI the driver sees: the connector
+alone decides the TLS it gets.
 
 The credential is the user's password. It reaches the connector on stdin
 only, goes to the driver as a field (never inside a URI), and is removed from

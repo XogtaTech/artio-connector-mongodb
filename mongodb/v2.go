@@ -160,7 +160,7 @@ func connectTo(ctx context.Context, cfg connect.Config) (*connection, error) {
 	if err != nil {
 		return nil, err
 	}
-	scrub := scrubber(pw)
+	scrub := scrubber(pw, o.keyPassword)
 	st, err := dial(ctx, o, pw)
 	if err != nil {
 		return nil, scrub(err)

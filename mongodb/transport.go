@@ -49,7 +49,21 @@ var (
 	noOCSPAliases   = map[string]bool{"tlsdisableocspendpointcheck": true}
 	// A CA file named in the URI: options.tls_root_ca is the one way.
 	caFileAliases = map[string]bool{"tlscafile": true, "sslcertificateauthorityfile": true}
+	// The client certificate and key, and the password that decrypts the
+	// key. The password is a secret in the URI: taken (the driver needs it),
+	// warned on every connection, scrubbed from every error.
+	keyFileAliases     = map[string]bool{"tlscertificatekeyfile": true, "sslclientcertificatekeyfile": true}
+	keyPasswordAliases = map[string]bool{"tlscertificatekeyfilepassword": true, "sslclientcertificatekeypassword": true}
 )
+
+// keyPasswordWarning says that the URI carries the client key's password,
+// naming the option and never its value, and what to do instead.
+func keyPasswordWarning(by string) string {
+	return "options.uri carries " + by + ", a secret in the URI: the connector never writes its value " +
+		"(it is redacted from every error), but a URI is configuration that is copied and shown. " +
+		"Prefer the client key unencrypted in an owner-only file named by tlsCertificateKeyFile, " +
+		"with no password in the URI"
+}
 
 // isTLSAlias says whether an option name (lower case) is one of MongoDB's
 // TLS settings, which this connector takes in its options as well as in
@@ -183,8 +197,22 @@ func decideTLS(o *options, opts map[string]string, uri string) (string, error) {
 		return "", err
 	}
 	var kept []string
+	keyFile := false
 	for _, p := range pairs {
 		lower := strings.ToLower(p.key)
+		if keyFileAliases[lower] {
+			keyFile = true
+		}
+		if keyPasswordAliases[lower] {
+			// Refusals name the option, never the value.
+			if o.keyPasswordBy != "" {
+				return "", fmt.Errorf("mongodb: options.uri has %s and %s; give the key's password once", o.keyPasswordBy, p.key)
+			}
+			if p.value == "" {
+				return "", fmt.Errorf("mongodb: options.uri has %s with no value", p.key)
+			}
+			o.keyPasswordBy, o.keyPassword = p.key, p.value
+		}
 		if caFileAliases[lower] {
 			return "", fmt.Errorf("mongodb: options.uri has %s; use options.tls_root_ca", p.key)
 		}
@@ -205,6 +233,9 @@ func decideTLS(o *options, opts map[string]string, uri string) (string, error) {
 		}
 	}
 
+	if o.keyPasswordBy != "" && !keyFile {
+		return "", fmt.Errorf("mongodb: options.uri has %s and no tlsCertificateKeyFile; the password decrypts that file's key", o.keyPasswordBy)
+	}
 	if o.plaintext, err = plain.decide(); err != nil {
 		return "", err
 	}
@@ -227,6 +258,9 @@ func decideTLS(o *options, opts map[string]string, uri string) (string, error) {
 		}
 		if o.tlsRootCA != "" {
 			return "", fmt.Errorf("mongodb: %s turns TLS off, and options.tls_root_ca configures TLS; choose one", o.weakBy[0])
+		}
+		if o.keyPasswordBy != "" {
+			return "", fmt.Errorf("mongodb: %s turns TLS off, and options.uri %s configures TLS; choose one", o.weakBy[0], o.keyPasswordBy)
 		}
 	case o.tlsSkipVerify:
 		// Verification off covers revocation; those settings are named, not

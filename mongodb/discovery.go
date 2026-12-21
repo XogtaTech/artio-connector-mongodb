@@ -107,7 +107,7 @@ func discover(ctx context.Context, cfg connect.Config, schema string) (store, fu
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	scrub := scrubber(pw)
+	scrub := scrubber(pw, o.keyPassword)
 	st, err := dial(ctx, o, pw)
 	if err != nil {
 		return nil, nil, nil, scrub(err)

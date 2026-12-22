@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.6.0
 
 - **A client key's password in the URI is warned about and never echoed.**
   `tlsCertificateKeyFilePassword` (or `sslClientCertificateKeyPassword`) in
